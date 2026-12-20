@@ -1,0 +1,53 @@
+name: Kindle Wetterbild aktualisieren
+
+on:
+  schedule:
+    # Off-Peak-Minuten (:22/:52) statt :00/:30 fuer puenktlichere GitHub-Actions-Cron-Laeufe
+    # (rechtzeitig vor dem Kindle-Wecker um :02/:32)
+    - cron: "22,52 * * * *"
+  workflow_dispatch:
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Schriftart und Pakete installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core
+          pip install -r requirements.txt
+
+      - name: Wetterbild erzeugen
+        env:
+          WEATHER_MODEL: "geosphere_seamless"
+          HOURLY_STEP: "2"
+          CITY: "Wien Mariahilf"
+          LAT: "48.1955"
+          LON: "16.3490"
+          TIMEZONE: "Europe/Vienna"
+          MORNING_PREFIX: ${{ secrets.MORNING_PREFIX }}
+          MORNING_START: "04:50"
+          MORNING_END: "07:50"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python generate_weather.py
+
+      - name: Auf Webspace hochladen
+        env:
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_PORT: ${{ secrets.FTP_PORT }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASS: ${{ secrets.FTP_PASS }}
+          FTP_DIR: ${{ secrets.FTP_DIR }}
+          FTP_FILENAME: ${{ secrets.FTP_FILENAME }}
+          FTP_USE_TLS: ${{ secrets.FTP_USE_TLS }}
+        run: python upload_ftp.py
