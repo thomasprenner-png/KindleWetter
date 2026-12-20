@@ -40,8 +40,8 @@ MORNING_START = os.getenv("MORNING_START", "04:50")
 MORNING_END = os.getenv("MORNING_END", "07:50")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
-GOOD_NEWS_FEED = os.getenv("GOOD_NEWS_FEED", "https://goodnews.eu/feed/").strip()
-GOOD_NEWS_FALLBACK_FEED = "https://www.goodnewsnetwork.org/feed/"
+GOOD_NEWS_FEED = os.getenv("GOOD_NEWS_FEED", "https://www.goodnewsnetwork.org/feed/").strip()
+GOOD_NEWS_FALLBACK_FEED = "https://reasonstobecheerful.world/feed/"
 
 FONT_REG_CANDIDATES = [
     os.getenv("FONT_REG", ""),
@@ -312,10 +312,10 @@ def _clean_text(text: str, max_len: int = 120) -> str:
 
 
 def _sanitize_greeting(text: str) -> str:
-    cleaned = _clean_text(text, max_len=110)
+    cleaned = _clean_text(text, max_len=135)
     if MORNING_PREFIX and not cleaned.lower().startswith(MORNING_PREFIX.lower()):
         cleaned = f"{MORNING_PREFIX} {cleaned}".strip()
-    return _clean_text(cleaned, max_len=110)
+    return _clean_text(cleaned, max_len=135)
 
 
 def _best_item_url(item: ET.Element) -> str:
@@ -331,9 +331,14 @@ def _best_item_url(item: ET.Element) -> str:
 def fetch_good_news_headlines(demo: bool = False) -> list[tuple[str, str]]:
     if demo:
         return [
-            ("HPV-Impfung zeigt große Wirkung", "https://goodnews.eu/?p=10289"),
-            ("Deutschland verbraucht deutlich weniger Energie", "https://goodnews.eu/?p=10289"),
-            ("Österreich schützt 16.400 Hektar für die Artenvielfalt", "https://goodnews.eu/?p=10282"),
+            (
+                "Eating Walnuts Can Lower Cholesterol, Alzheimer's Risk, Heart Stress – And Now Diabetes",
+                "https://www.goodnewsnetwork.org/?p=245076",
+            ),
+            (
+                "Hearing Test May Detect Deadly Diseases Like Cancer Before Other Symptoms Show",
+                "https://www.goodnewsnetwork.org/?p=245070",
+            ),
         ]
 
     feeds = [u for u in (GOOD_NEWS_FEED, GOOD_NEWS_FALLBACK_FEED) if u]
@@ -341,30 +346,27 @@ def fetch_good_news_headlines(demo: bool = False) -> list[tuple[str, str]]:
         try:
             resp = requests.get(
                 feed_url,
-                headers={"User-Agent": "KindleWetter/1.0"},
+                headers={"User-Agent": "Mozilla/5.0 KindleWetter/1.0"},
                 timeout=12,
             )
             if not resp.ok:
                 continue
             root = ET.fromstring(resp.content)
             headlines: list[tuple[str, str]] = []
-            for item in root.findall(".//item")[:5]:
+            for item in root.findall(".//item")[:12]:
                 title = (item.findtext("title") or "").strip()
                 url = _best_item_url(item)
                 if not title:
                     continue
-                # goodnews.eu fasst oft 3 Kurzmeldungen kommagetrennt im Titel zusammen
-                if "goodnews.eu" in feed_url and "," in title:
-                    for part in title.split(","):
-                        p = _clean_text(part, max_len=120)
-                        if len(p) >= 18:
-                            headlines.append((p, url))
-                else:
-                    p = _clean_text(title, max_len=120)
-                    if len(p) >= 18 and not p.lower().startswith("good news in history"):
-                        headlines.append((p, url))
+                p = _clean_text(title, max_len=140)
+                low = p.lower()
+                if len(p) < 18 or low.startswith("good news in history") or "podcast" in low:
+                    continue
+                headlines.append((p, url))
+                if len(headlines) >= 8:
+                    break
             if headlines:
-                return headlines[:8]
+                return headlines
         except Exception as exc:
             print(f"Good-News-Feed Fehler ({feed_url}): {exc}", file=sys.stderr)
     return []
@@ -585,10 +587,10 @@ def _fetch_llm_morning_content(
         f"Antworte AUSSCHLIESSLICH als kompaktes JSON-Objekt mit genau drei Feldern:\n"
         f'{{"greeting": "...", "good_news": "...", "news_index": 0}}\n'
         f"Regeln:\n"
-        f"1. greeting: Beginnt EXAKT mit '{MORNING_PREFIX} ', max. 80 Zeichen, 1–2 herzliche Sätze die "
-        f"gleichzeitig das heutige Wetter kurz und natürlich einordnen (z. B. mild/windig/Regen am Nachmittag).\n"
+        f"1. greeting: Beginnt EXAKT mit '{MORNING_PREFIX} ', genau 1 kurzer herzlicher Satz (max. 70 Zeichen), "
+        f"der gleichzeitig das heutige Wetter natürlich einordnet (z. B. mild/windig/Regen am Nachmittag).\n"
         f"2. good_news: Wähle die erfreulichste echte Schlagzeile aus der Liste oben, gib deren Nummer in news_index an "
-        f"und fasse sie in 1 klarem, positivem deutschem Satz zusammen (max. 78 Zeichen, OHNE Präfix wie 'Gute Nachricht:'). "
+        f"und übersetze/fasse sie in 1 klarem, positivem deutschem Satz zusammen (max. 78 Zeichen, OHNE Präfix wie 'Gute Nachricht:'). "
         f"Falls die Liste leer ist, lasse good_news leer und news_index null.\n"
         f"3. Echte deutsche Umlaute (ä, ö, ü, ß), KEINE Emojis, KEIN Markdown."
     )
