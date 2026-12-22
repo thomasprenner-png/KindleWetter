@@ -366,51 +366,54 @@ def fetch_web_good_news_via_gemini(now: datetime) -> tuple[str | None, str | Non
         f"(bevorzugt aus Österreich/Europa oder international). "
         f"Wichtig: Der gesamte Artikel muss eine eindeutig positive Meldung sein – wähle KEINE negativen oder kontroversen Artikel "
         f"mit nur einem positiven Nebensatz. "
-        f"Fasse die gute Nachricht in genau EINEM klaren, positiven deutschen Satz zusammen "
-        f"(max. 82 Zeichen, echte deutsche Umlaute ä/ö/ü/ß, KEINE Emojis, KEIN Präfix wie 'Gute Nachricht:', KEIN Markdown)."
+        f"Fasse die gute Nachricht in genau EINEM kurzen, positiven deutschen Satz zusammen "
+        f"(max. 68 Zeichen, OHNE Datum im Satz, echte deutsche Umlaute ä/ö/ü/ß, KEINE Emojis, KEIN Präfix wie 'Gute Nachricht:', KEIN Markdown)."
     )
 
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        resp = requests.post(
-            url,
-            params={"key": gemini_key},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "tools": [{"google_search": {}}],
-                "generationConfig": {"temperature": 0.5, "maxOutputTokens": 260},
-            },
-            timeout=25,
-        )
-        if not resp.ok:
-            print(f"Gemini Google-Search Hinweis ({resp.status_code}): nutze Backup-Feed", file=sys.stderr)
+    for _attempt in range(2):
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+            resp = requests.post(
+                url,
+                params={"key": gemini_key},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "tools": [{"google_search": {}}],
+                    "generationConfig": {"temperature": 0.5, "maxOutputTokens": 260},
+                },
+                timeout=25,
+            )
+            if not resp.ok:
+                print(f"Gemini Google-Search Hinweis ({resp.status_code}): nutze Backup-Feed", file=sys.stderr)
+                return None, None
+
+            data = resp.json()
+            cand = data["candidates"][0]
+            parts = cand.get("content", {}).get("parts", [])
+            raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            if not raw_text:
+                continue
+
+            news_text = _clean_text(raw_text, max_len=105)
+            for prefix in ("Gute Nachricht:", "Gute Nachrichten:"):
+                if news_text.lower().startswith(prefix.lower()):
+                    news_text = news_text[len(prefix) :].strip()
+
+            chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+            news_url: str | None = None
+            for chunk in chunks:
+                uri = (chunk.get("web", {}) or {}).get("uri", "").strip()
+                if uri.startswith(("http://", "https://")):
+                    resolved = _resolve_clean_url(uri)
+                    if "vertexaisearch.cloud.google.com" not in resolved and len(resolved) <= 180:
+                        news_url = resolved
+                        break
+            if news_url:
+                return news_text, news_url
+        except Exception as exc:
+            print(f"Gemini Google-Search Fehler ({exc}): nutze Backup-Feed", file=sys.stderr)
             return None, None
-
-        data = resp.json()
-        cand = data["candidates"][0]
-        parts = cand.get("content", {}).get("parts", [])
-        raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-        if not raw_text:
-            return None, None
-
-        news_text = _clean_text(raw_text, max_len=105)
-        for prefix in ("Gute Nachricht:", "Gute Nachrichten:"):
-            if news_text.lower().startswith(prefix.lower()):
-                news_text = news_text[len(prefix) :].strip()
-
-        chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
-        news_url: str | None = None
-        for chunk in chunks:
-            uri = (chunk.get("web", {}) or {}).get("uri", "").strip()
-            if uri.startswith(("http://", "https://")):
-                resolved = _resolve_clean_url(uri)
-                if "vertexaisearch.cloud.google.com" not in resolved and len(resolved) <= 180:
-                    news_url = resolved
-                    break
-        return news_text, news_url
-    except Exception as exc:
-        print(f"Gemini Google-Search Fehler ({exc}): nutze Backup-Feed", file=sys.stderr)
-        return None, None
+    return None, None
 
 
 def fetch_backup_news_headlines(demo: bool = False) -> list[tuple[str, str]]:
