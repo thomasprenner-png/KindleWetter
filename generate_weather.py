@@ -1301,7 +1301,8 @@ def render_image(data: dict, demo: bool = False, force_morning: bool = False) ->
     img = Image.new("L", (WIDTH, HEIGHT), 255)
     draw = ImageDraw.Draw(img)
 
-    date_label = f"{WEEKDAYS_SHORT[now.weekday()]}, {now.strftime('%d.%m. · %H:%M')}"
+    date_left = f"{WEEKDAYS[now.weekday()]}, {now.strftime('%d.%m.')}"
+    time_right = f"Stand {now.strftime('%H:%M')}"
 
     if today_daily:
         t_min_0 = round(today_daily["t_min"])
@@ -1322,12 +1323,12 @@ def render_image(data: dict, demo: bool = False, force_morning: bool = False) ->
 
     if morning_text:
         # --- MORGEN-LAYOUT (05:00 - 08:00): Morgen-Karte + Aktuell + Kleidung & Schirm + Stunden + Morgen ---
-        draw.text((32, 28), CITY, font=load_font(32, bold=True), fill=0, anchor="lm")
-        draw.text((568, 28), date_label, font=load_font(20), fill=50, anchor="rm")
-        draw.line((32, 50, 568, 50), fill=0, width=2)
+        draw.text((32, 26), date_left, font=load_font(26, bold=True), fill=0, anchor="lm")
+        draw.text((568, 26), time_right, font=load_font(20), fill=50, anchor="rm")
+        draw.line((32, 46, 568, 46), fill=0, width=2)
 
         qr_img = build_qr_image(good_news_url, max_px=88) if good_news_text else None
-        card_top = 58
+        card_top = 56
         text_left = 44
         if qr_img is not None:
             qr_w, qr_h = qr_img.size
@@ -1439,12 +1440,12 @@ def render_image(data: dict, demo: bool = False, force_morning: bool = False) ->
             draw.text((568, yc), f"{d_min}° / {d_max}°", font=load_font(24, bold=True), fill=0, anchor="rm")
     else:
         # --- TAGES-LAYOUT (08:00 - 24:00): Aktuell + Große Kleidung & Schirm-Karte + Stunden + Morgen ---
-        draw.text((32, 32), CITY, font=load_font(35, bold=True), fill=0, anchor="lm")
-        draw.text((568, 32), date_label, font=load_font(22), fill=50, anchor="rm")
-        draw.line((32, 58, 568, 58), fill=0, width=2)
+        draw.text((32, 28), date_left, font=load_font(28, bold=True), fill=0, anchor="lm")
+        draw.text((568, 28), time_right, font=load_font(22), fill=50, anchor="rm")
+        draw.line((32, 50, 568, 50), fill=0, width=2)
 
         # Aktuelles Wetter (groß & auf einen Blick)
-        cur_top = 66
+        cur_top = 60
         draw_weather_icon(draw, cur_cond_key, 124, cur_top + 54, 118, is_day=cur_is_day)
         draw_moon_badge(draw, 124, cur_top + 130, now, font_size=17, radius=9.5)
         draw.text((232, cur_top - 4), f"{round(cur_temp)}°", font=load_font(90, bold=True), fill=0, anchor="lt")
