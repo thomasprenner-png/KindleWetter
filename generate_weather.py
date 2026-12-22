@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -157,11 +158,22 @@ def fetch_weather() -> dict:
     if WEATHER_MODEL and WEATHER_MODEL != "best_match":
         params["models"] = WEATHER_MODEL
 
-    resp = requests.get(OPEN_METEO_ENDPOINT, params=params, timeout=30)
-    if not resp.ok:
-        print(f"Open-Meteo API Fehler {resp.status_code}: {resp.text}", file=sys.stderr)
-        resp.raise_for_status()
-    return resp.json()
+    last_err: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(OPEN_METEO_ENDPOINT, params=params, timeout=30)
+            if resp.ok:
+                return resp.json()
+            print(f"Open-Meteo API Fehler {resp.status_code} (Versuch {attempt}/3): {resp.text}", file=sys.stderr)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            last_err = exc
+            if attempt < 3:
+                wait_s = attempt * 4
+                print(f"Open-Meteo Versuch {attempt}/3 fehlgeschlagen ({exc}) – warte {wait_s}s...", file=sys.stderr)
+                time.sleep(wait_s)
+    assert last_err is not None
+    raise last_err
 
 
 def build_demo_data(tz: ZoneInfo) -> dict:

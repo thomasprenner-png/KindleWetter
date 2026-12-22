@@ -1,11 +1,11 @@
 name: Kindle Wetterbild aktualisieren
 
 on:
-  schedule:
-    # Off-Peak-Minuten (:22/:52) statt :00/:30 fuer puenktlichere GitHub-Actions-Cron-Laeufe
-    # (rechtzeitig vor dem Kindle-Wecker um :02/:32)
-    - cron: "22,52 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: kindle-wetter-upload
+  cancel-in-progress: false
 
 jobs:
   build-and-upload:
