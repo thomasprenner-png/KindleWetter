@@ -31,7 +31,7 @@ PID_FILE="/tmp/weather-daemon.pid"
 NIGHT_START_HOUR=0    # 00:00
 NIGHT_END_HOUR=5      # 05:00 (erstes Morgen-Update um 05:02)
 WAKE_MINUTE_OFFSET=2  # :02 und :32 (2 Minuten nach GitHub Actions :00/:30)
-WIFI_TIMEOUT=90       # Max. Sekunden warten auf WLAN-Verbindung
+WIFI_TIMEOUT=105      # Max. Sekunden warten auf WLAN-Verbindung
 LOW_BATT_PCT=10       # Warnung am unteren Rand unter 10% Akku
 RESOLV_BAK="/tmp/wetter_resolv.conf.bak"
 FAIL_COUNT=0
@@ -70,7 +70,7 @@ wifi_on() {
             lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
             lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
         fi
-        if [ "$i" -eq 35 ] || [ "$i" -eq 65 ]; then
+        if [ "$i" -eq 50 ] || [ "$i" -eq 80 ]; then
             log "WLAN noch ohne IP nach ${i}s - kompletter Reset von wifid + ar6000"
             ifconfig wlan0 down 2>/dev/null || true
             if [ -x /etc/init.d/wifid ]; then
@@ -164,10 +164,12 @@ wifi_off() {
 }
 
 check_battery() {
-    if ! command -v gasgauge-info >/dev/null 2>&1; then
-        return 0
+    BATT_RAW=""
+    if command -v gasgauge-info >/dev/null 2>&1; then
+        BATT_RAW=$(gasgauge-info -s 2>/dev/null || gasgauge-info -c 2>/dev/null || true)
+    elif [ -r /sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity ]; then
+        BATT_RAW=$(cat /sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity 2>/dev/null || true)
     fi
-    BATT_RAW=$(gasgauge-info -s 2>/dev/null || true)
     BATT_NUM=$(printf '%s' "$BATT_RAW" | tr -dc '0-9')
     if [ -n "$BATT_NUM" ]; then
         log "Akku: ${BATT_NUM}%"
