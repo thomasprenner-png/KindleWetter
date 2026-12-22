@@ -41,8 +41,7 @@ MORNING_START = os.getenv("MORNING_START", "04:50")
 MORNING_END = os.getenv("MORNING_END", "07:50")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
-GOOD_NEWS_FEED = os.getenv("GOOD_NEWS_FEED", "https://www.goodnewsnetwork.org/feed/").strip()
-GOOD_NEWS_FALLBACK_FEED = "https://reasonstobecheerful.world/feed/"
+BACKUP_NEWS_FEED = os.getenv("BACKUP_NEWS_FEED", "https://rss.orf.at/science.xml").strip()
 
 FONT_REG_CANDIDATES = [
     os.getenv("FONT_REG", ""),
@@ -330,58 +329,115 @@ def _sanitize_greeting(text: str) -> str:
     return _clean_text(cleaned, max_len=135)
 
 
-def _best_item_url(item: ET.Element) -> str:
-    link = (item.findtext("link") or "").strip()
-    guid = (item.findtext("guid") or "").strip()
-    # Kurze WordPress-GUIDs wie "https://goodnews.eu/?p=10289" ergeben deutlich
-    # gröbere, auf E-Ink viel leichter scanbare QR-Codes und leiten sauber weiter.
-    if guid.startswith(("http://", "https://")) and (not link or len(guid) < len(link)):
-        return guid
-    return link
-
-
-def fetch_good_news_headlines(demo: bool = False) -> list[tuple[str, str]]:
-    if demo:
-        return [
-            (
-                "Eating Walnuts Can Lower Cholesterol, Alzheimer's Risk, Heart Stress – And Now Diabetes",
-                "https://www.goodnewsnetwork.org/?p=245076",
-            ),
-            (
-                "Hearing Test May Detect Deadly Diseases Like Cancer Before Other Symptoms Show",
-                "https://www.goodnewsnetwork.org/?p=245070",
-            ),
-        ]
-
-    feeds = [u for u in (GOOD_NEWS_FEED, GOOD_NEWS_FALLBACK_FEED) if u]
-    for feed_url in feeds:
+def _resolve_clean_url(uri: str) -> str:
+    """Löst Google-Grounding-Redirects auf die echte Artikel-URL auf und entfernt Tracking-Parameter."""
+    url = uri.strip()
+    if "vertexaisearch.cloud.google.com/grounding-api-redirect" in url:
         try:
             resp = requests.get(
-                feed_url,
+                url,
                 headers={"User-Agent": "Mozilla/5.0 KindleWetter/1.0"},
-                timeout=12,
+                allow_redirects=True,
+                stream=True,
+                timeout=8,
             )
-            if not resp.ok:
-                continue
-            root = ET.fromstring(resp.content)
-            headlines: list[tuple[str, str]] = []
-            for item in root.findall(".//item")[:12]:
-                title = (item.findtext("title") or "").strip()
-                url = _best_item_url(item)
-                if not title:
-                    continue
-                p = _clean_text(title, max_len=140)
-                low = p.lower()
-                if len(p) < 18 or low.startswith("good news in history") or "podcast" in low:
-                    continue
-                headlines.append((p, url))
-                if len(headlines) >= 8:
+            if resp.url and resp.url.startswith(("http://", "https://")):
+                url = resp.url.strip()
+            resp.close()
+        except Exception:
+            pass
+    # UTM-/Tracking-Query-Parameter entfernen, damit der QR-Code schön grob & scanbar bleibt
+    if "?" in url and any(k in url for k in ("utm_", "fbclid", "gclid")):
+        url = url.split("?", 1)[0]
+    return url
+
+
+def fetch_web_good_news_via_gemini(now: datetime) -> tuple[str | None, str | None]:
+    """Sucht per Gemini Live-Google-Search selbstständig eine echte positive Tagesmeldung inkl. Quellen-URL."""
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        return None, None
+
+    today_str = now.strftime("%d.%m.%Y")
+    yesterday_str = (now - timedelta(days=1)).strftime("%d.%m.%Y")
+    prompt = (
+        f"Nutze unbedingt die Google-Suche und finde EINE echte, tagesaktuelle, rundum positive und erfreuliche Nachricht "
+        f"von heute ({today_str}) oder gestern ({yesterday_str}) aus Wissenschaft, Medizin, Naturschutz, Kultur oder Gesellschaft "
+        f"(bevorzugt aus Österreich/Europa oder international). "
+        f"Wichtig: Der gesamte Artikel muss eine eindeutig positive Meldung sein – wähle KEINE negativen oder kontroversen Artikel "
+        f"mit nur einem positiven Nebensatz. "
+        f"Fasse die gute Nachricht in genau EINEM klaren, positiven deutschen Satz zusammen "
+        f"(max. 82 Zeichen, echte deutsche Umlaute ä/ö/ü/ß, KEINE Emojis, KEIN Präfix wie 'Gute Nachricht:', KEIN Markdown)."
+    )
+
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+        resp = requests.post(
+            url,
+            params={"key": gemini_key},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "tools": [{"google_search": {}}],
+                "generationConfig": {"temperature": 0.5, "maxOutputTokens": 260},
+            },
+            timeout=25,
+        )
+        if not resp.ok:
+            print(f"Gemini Google-Search Hinweis ({resp.status_code}): nutze Backup-Feed", file=sys.stderr)
+            return None, None
+
+        data = resp.json()
+        cand = data["candidates"][0]
+        parts = cand.get("content", {}).get("parts", [])
+        raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        if not raw_text:
+            return None, None
+
+        news_text = _clean_text(raw_text, max_len=105)
+        for prefix in ("Gute Nachricht:", "Gute Nachrichten:"):
+            if news_text.lower().startswith(prefix.lower()):
+                news_text = news_text[len(prefix) :].strip()
+
+        chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+        news_url: str | None = None
+        for chunk in chunks:
+            uri = (chunk.get("web", {}) or {}).get("uri", "").strip()
+            if uri.startswith(("http://", "https://")):
+                resolved = _resolve_clean_url(uri)
+                if "vertexaisearch.cloud.google.com" not in resolved and len(resolved) <= 180:
+                    news_url = resolved
                     break
-            if headlines:
-                return headlines
-        except Exception as exc:
-            print(f"Good-News-Feed Fehler ({feed_url}): {exc}", file=sys.stderr)
-    return []
+        return news_text, news_url
+    except Exception as exc:
+        print(f"Gemini Google-Search Fehler ({exc}): nutze Backup-Feed", file=sys.stderr)
+        return None, None
+
+
+def fetch_backup_news_headlines(demo: bool = False) -> list[tuple[str, str]]:
+    """Stilles Backup (ORF Science RSS), falls Google Search einmal keine Quelle liefert."""
+    if demo:
+        return [
+            ("Das menschliche Gehirn kann einen Roboter-Daumen fast sofort intuitiv steuern.", "https://science.orf.at/"),
+        ]
+    if not BACKUP_NEWS_FEED:
+        return []
+    try:
+        resp = requests.get(BACKUP_NEWS_FEED, headers={"User-Agent": "Mozilla/5.0 KindleWetter/1.0"}, timeout=12)
+        if not resp.ok:
+            return []
+        root = ET.fromstring(resp.content)
+        items = root.findall(".//item") or root.findall(".//{http://purl.org/rss/1.0/}item")
+        headlines: list[tuple[str, str]] = []
+        for item in items[:10]:
+            title = (item.findtext("title") or item.findtext("{http://purl.org/rss/1.0/}title") or "").strip()
+            link = (item.findtext("link") or item.findtext("{http://purl.org/rss/1.0/}link") or "").strip()
+            p = _clean_text(title, max_len=120)
+            if len(p) >= 16 and link:
+                headlines.append((p, link))
+        return headlines[:6]
+    except Exception as exc:
+        print(f"Backup-News-Feed Fehler: {exc}", file=sys.stderr)
+        return []
 
 
 def summarize_day_periods(hourly_entries: list[dict], today_date) -> str:
@@ -767,7 +823,12 @@ def resolve_morning_content(
     if not force and not is_morning_window(now):
         return None, None, None, None
 
-    headlines = fetch_good_news_headlines(demo=demo)
+    # 1. Primär: Selbstständige Websuche per Gemini Google-Search-Grounding (ohne externen Dienst)
+    web_news, web_url = (None, None) if demo else fetch_web_good_news_via_gemini(now)
+    headlines: list[tuple[str, str]] = []
+    if not web_news:
+        headlines = fetch_backup_news_headlines(demo=demo)
+
     fallback_news = headlines[0][0] if headlines else None
     fallback_url = headlines[0][1] if headlines else None
     period_summary = summarize_day_periods(hourly_entries, now.date())
@@ -803,11 +864,16 @@ def resolve_morning_content(
     outfit = llm_outfit or _fallback_outfit_advice(
         hourly_entries, now.date(), t_min, t_max, cur_feels, cur_wind, cur_gust, cond_key, umbrella
     )
-    good_news = llm_news or fallback_news
-    if news_idx is not None and 0 <= news_idx < len(headlines):
-        good_news_url = headlines[news_idx][1]
+
+    if web_news:
+        good_news = web_news
+        good_news_url = web_url
     else:
-        good_news_url = fallback_url
+        good_news = llm_news or fallback_news
+        if news_idx is not None and 0 <= news_idx < len(headlines):
+            good_news_url = headlines[news_idx][1]
+        else:
+            good_news_url = fallback_url
     return greeting, outfit, good_news, good_news_url
 
 
@@ -1183,47 +1249,19 @@ def draw_outfit_card(
     umbrella: str,
     compact: bool = False,
 ) -> None:
-    """Zeichnet die gut lesbare Kleidungs- & Regenschirm-Empfehlungskarte."""
+    """Zeichnet die gut lesbare Kleidungs- & Regenschirm-Empfehlungskarte ohne Überschrift."""
     draw.rounded_rectangle((32, card_top, 568, card_bottom), radius=10, fill=244, outline=0, width=2)
 
-    title_font = load_font(18 if compact else 20, bold=True)
-    badge_font = load_font(15 if compact else 17, bold=True)
-    header_cy = card_top + (20 if compact else 24)
-    draw.text((48, header_cy), "Kleidung & Schirm", font=title_font, fill=0, anchor="lm")
-
-    # Schirm-Badge rechts oben in der Karte
-    badge_labels = {"ja": "Schirm: Ja", "evtl": "Schirm: Evtl.", "nein": "Schirm: Nein"}
-    badge_text = badge_labels.get(umbrella, "Schirm: Nein")
-    bw = _text_width(draw, badge_text, badge_font)
-    pad_x = 12
-    pill_h = 26 if compact else 30
-    pill_x2 = 554
-    pill_x1 = pill_x2 - bw - 2 * pad_x
-    pill_y1 = header_cy - pill_h / 2
-    pill_y2 = header_cy + pill_h / 2
-
-    if umbrella == "ja":
-        draw.rounded_rectangle((pill_x1, pill_y1, pill_x2, pill_y2), radius=pill_h / 2, fill=0, outline=0, width=1)
-        draw.text(((pill_x1 + pill_x2) / 2, header_cy), badge_text, font=badge_font, fill=255, anchor="mm")
-    elif umbrella == "evtl":
-        draw.rounded_rectangle((pill_x1, pill_y1, pill_x2, pill_y2), radius=pill_h / 2, fill=90, outline=0, width=1)
-        draw.text(((pill_x1 + pill_x2) / 2, header_cy), badge_text, font=badge_font, fill=255, anchor="mm")
-    else:
-        draw.rounded_rectangle((pill_x1, pill_y1, pill_x2, pill_y2), radius=pill_h / 2, fill=255, outline=80, width=2)
-        draw.text(((pill_x1 + pill_x2) / 2, header_cy), badge_text, font=badge_font, fill=20, anchor="mm")
-
-    sep_y = card_top + (38 if compact else 44)
-    draw.line((46, sep_y, 554, sep_y), fill=180, width=1)
-
-    body_top = sep_y + (8 if compact else 10)
-    body_h = card_bottom - body_top - 8
-    sizes = (18, 17, 16, 15) if compact else (21, 20, 19, 18, 17)
-    max_lines = 4 if compact else 5
+    pad_y = 12 if compact else 16
+    body_top = card_top + pad_y
+    body_h = (card_bottom - card_top) - 2 * pad_y
+    sizes = (20, 19, 18, 17, 16) if compact else (23, 22, 21, 20, 19, 18)
+    max_lines = 5
     lines, font = wrap_multiline(
         draw, outfit_text, max_width=504, max_lines=max_lines, bold=False, sizes=sizes
     )
-    fsize = int(getattr(font, "size", 18))
-    line_h = fsize + (5 if compact else 7)
+    fsize = int(getattr(font, "size", 19))
+    line_h = fsize + (6 if compact else 8)
     total_h = len(lines) * line_h
     y_cur = body_top + max(0, (body_h - total_h) // 2)
     for line in lines:
