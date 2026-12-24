@@ -78,7 +78,7 @@ wan_off() {
         /etc/init.d/wand stop >/dev/null 2>&1 || true
     fi
     if [ -x /usr/sbin/wancontrol ]; then
-        /usr/sbin/wancontrol wanoff >/dev/null 2>&1 || true
+        /usr/sbin/wancontrol wanoffkill >/dev/null 2>&1 || /usr/sbin/wancontrol wanoff >/dev/null 2>&1 || true
     fi
     if [ -w /sys/devices/platform/fsl-ehci.0/usb1/power/wakeup ]; then
         echo disabled > /sys/devices/platform/fsl-ehci.0/usb1/power/wakeup 2>/dev/null || true
@@ -129,46 +129,58 @@ listen_for_keydown() {
     done
 }
 
-wifi_on() {
-    if ! lsmod 2>/dev/null | grep -q '^ar6000 '; then
-        modprobe ar6000 >/dev/null 2>&1 || true
-        sleep 2
-        if [ -x /etc/init.d/wifid ]; then
-            /etc/init.d/wifid start >/dev/null 2>&1 || true
-        fi
-        sleep 3
+wifi_start_stack() {
+    # Kindle 3 (luigi) hat kein modprobe, sondern /etc/init.d/pre-wifid
+    # (laedt ar6000 per loadAR6000.sh inkl. EEPROM/MAC und startet wpa_supplicant sauber!)
+    if [ -x /etc/init.d/pre-wifid ]; then
+        /etc/init.d/pre-wifid start >/dev/null 2>&1 || true
+    elif [ -x /etc/init.d/wifi ]; then
+        /etc/init.d/wifi >/dev/null 2>&1 || true
+        [ -x /etc/init.d/wpa_supplicant ] && /etc/init.d/wpa_supplicant start >/dev/null 2>&1 || true
     fi
-
-    # 1. Warten bis wlan0 eine echte IPv4-Adresse hat (nicht 169.254.x.x)
-    #    Wichtig: lipc-set-prop NUR einmal am Anfang anstossen (nicht alle 10s, sonst bricht wpa_supplicant ab!)
-    wan_off
+    if [ -x /etc/init.d/wifid ]; then
+        /etc/init.d/wifid start >/dev/null 2>&1 || true
+    fi
+    sleep 3
     if [ -x /usr/bin/lipc-set-prop ]; then
-        /usr/bin/lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
-        /usr/bin/lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
+        /usr/bin/lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+        /usr/bin/lipc-set-prop -s com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
     fi
+}
+
+wifi_stop_stack() {
+    ifconfig wlan0 down 2>/dev/null || true
+    if [ -x /etc/init.d/wifid ]; then
+        /etc/init.d/wifid stop >/dev/null 2>&1 || true
+    fi
+    if [ -x /etc/init.d/pre-wifid ]; then
+        /etc/init.d/pre-wifid stop >/dev/null 2>&1 || true
+    else
+        [ -x /etc/init.d/wpa_supplicant ] && /etc/init.d/wpa_supplicant stop >/dev/null 2>&1 || true
+        [ -x /etc/init.d/wifi ] && /etc/init.d/wifi stop >/dev/null 2>&1 || true
+    fi
+    rmmod ar6000 2>/dev/null || true
+}
+
+wifi_on() {
     wan_off
+    if ! lsmod 2>/dev/null | grep -q '^ar6000 '; then
+        wifi_start_stack
+    else
+        if [ -x /usr/bin/lipc-set-prop ]; then
+            /usr/bin/lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+            /usr/bin/lipc-set-prop -s com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
+        fi
+    fi
 
     i=0
     GOT_IP=0
     while [ "$i" -lt "$WIFI_TIMEOUT" ]; do
-        if [ "$i" -eq 45 ] || [ "$i" -eq 80 ]; then
-            log "WLAN noch ohne IP nach ${i}s - kompletter Reset von wifid + ar6000"
-            ifconfig wlan0 down 2>/dev/null || true
-            if [ -x /etc/init.d/wifid ]; then
-                /etc/init.d/wifid stop >/dev/null 2>&1 || true
-            fi
-            sleep 1
-            rmmod ar6000 2>/dev/null || true
+        if [ "$i" -eq 30 ] || [ "$i" -eq 65 ]; then
+            log "WLAN noch ohne IP nach ${i}s - sauberer Neustart via pre-wifid"
+            wifi_stop_stack
             sleep 2
-            modprobe ar6000 >/dev/null 2>&1 || true
-            sleep 2
-            if [ -x /etc/init.d/wifid ]; then
-                /etc/init.d/wifid start >/dev/null 2>&1 || true
-            fi
-            sleep 3
-            if [ -x /usr/bin/lipc-set-prop ]; then
-                /usr/bin/lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
-            fi
+            wifi_start_stack
         fi
         IP=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
         case "$IP" in
@@ -239,19 +251,11 @@ wifi_on() {
 }
 
 wifi_off() {
-    # Wichtig: NICHT com.lab126.cmd wirelessEnable 0 setzen, sonst dauert der naechste WLAN-Start 90s;
-    # das Entladen von wifid + ar6000 schaltet den WLAN-Chip ohnehin komplett stromlos!
-    # Kindle 3: ar6000-Treiber blockiert sonst "echo mem > /sys/power/state" (-16 EBUSY)
-    if lsmod 2>/dev/null | grep -q '^ar6000 '; then
-        ifconfig wlan0 down 2>/dev/null || true
-        if [ -x /etc/init.d/wifid ]; then
-            /etc/init.d/wifid stop >/dev/null 2>&1 || true
-        fi
-        sleep 1
-        rmmod ar6000 2>/dev/null || true
-    fi
+    # Kindle 3: wifid + wpa_supplicant + ar6000 sauber via pre-wifid entladen
+    # (ar6000 blockiert sonst "echo mem > /sys/power/state" mit -16 EBUSY)
+    wifi_stop_stack
     i=0
-    while [ "$i" -lt 8 ]; do
+    while [ "$i" -lt 6 ]; do
         if ! lsmod 2>/dev/null | grep -q '^ar6000 '; then
             break
         fi
