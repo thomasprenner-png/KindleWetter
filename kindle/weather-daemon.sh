@@ -140,19 +140,18 @@ wifi_on() {
     fi
 
     # 1. Warten bis wlan0 eine echte IPv4-Adresse hat (nicht 169.254.x.x)
-    #    wand ist gestoppt + wanoff aktiv, sodass wirelessEnable 1 nur WLAN weckt und 3G aus bleibt
+    #    Wichtig: lipc-set-prop NUR einmal am Anfang anstossen (nicht alle 10s, sonst bricht wpa_supplicant ab!)
     wan_off
+    if [ -x /usr/bin/lipc-set-prop ]; then
+        /usr/bin/lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
+        /usr/bin/lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
+    fi
+    wan_off
+
     i=0
     GOT_IP=0
     while [ "$i" -lt "$WIFI_TIMEOUT" ]; do
-        if [ $((i % 10)) -eq 0 ] && [ -x /usr/bin/lipc-set-prop ]; then
-            /usr/bin/lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
-            /usr/bin/lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
-            if [ -x /usr/sbin/wancontrol ]; then
-                /usr/sbin/wancontrol wanoff >/dev/null 2>&1 || true
-            fi
-        fi
-        if [ "$i" -eq 35 ] || [ "$i" -eq 70 ]; then
+        if [ "$i" -eq 45 ] || [ "$i" -eq 80 ]; then
             log "WLAN noch ohne IP nach ${i}s - kompletter Reset von wifid + ar6000"
             ifconfig wlan0 down 2>/dev/null || true
             if [ -x /etc/init.d/wifid ]; then
@@ -167,6 +166,9 @@ wifi_on() {
                 /etc/init.d/wifid start >/dev/null 2>&1 || true
             fi
             sleep 3
+            if [ -x /usr/bin/lipc-set-prop ]; then
+                /usr/bin/lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
+            fi
         fi
         IP=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
         case "$IP" in
@@ -186,10 +188,18 @@ wifi_on() {
         return 1
     fi
 
-    # 2. DNS pruefen & reparieren:
+    # 2. Default-Gateway ueber wlan0 sicherstellen!
+    #    Wenn usbnet/auto (usb0) aktiv ist, setzt Amazons cmd oft keine Default-Route fuer wlan0
+    #    -> fuehrt sonst zu "wget: cannot connect to remote host: Network is unreachable"!
+    GW="${IP%.*}.1"
+    if ! route -n 2>/dev/null | grep '^0\.0\.0\.0 ' | grep -q 'wlan0'; then
+        route add default gw "$GW" dev wlan0 2>/dev/null || true
+        log "Default-Route ueber wlan0 (${GW}) gesetzt"
+    fi
+
+    # 3. DNS pruefen & reparieren:
     #    Wichtig: usbnet/auto schreibt oft "nameserver 192.168.2.1" (Mac ohne DNS-Server)
     #    in /etc/resolv.conf -> fuehrt sonst zu "wget: bad address"!
-    GW="${IP%.*}.1"
     j=0
     while [ "$j" -lt 4 ]; do
         if grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver 192\.168\.2\.' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver 192\.168\.15\.' /etc/resolv.conf 2>/dev/null; then
@@ -229,11 +239,8 @@ wifi_on() {
 }
 
 wifi_off() {
-    if [ -x /usr/bin/lipc-set-prop ]; then
-        /usr/bin/lipc-set-prop com.lab126.wifid enable 0 2>/dev/null || true
-        /usr/bin/lipc-set-prop com.lab126.cmd wirelessEnable 0 2>/dev/null || true
-    fi
-    sleep 2
+    # Wichtig: NICHT com.lab126.cmd wirelessEnable 0 setzen, sonst dauert der naechste WLAN-Start 90s;
+    # das Entladen von wifid + ar6000 schaltet den WLAN-Chip ohnehin komplett stromlos!
     # Kindle 3: ar6000-Treiber blockiert sonst "echo mem > /sys/power/state" (-16 EBUSY)
     if lsmod 2>/dev/null | grep -q '^ar6000 '; then
         ifconfig wlan0 down 2>/dev/null || true
@@ -481,7 +488,8 @@ run_cycle() {
 }
 
 # --- Start ---
-# Falls bereits eine aeltere Instanz laeuft, diese zuerst sauber beenden (verhindert Doppel-Laeufe)
+# Falls bereits eine aeltere Instanz laeuft, diese inkl. waitforkey zuerst sauber beenden
+killall waitforkey 2>/dev/null || true
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
     if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ]; then
@@ -498,7 +506,12 @@ log "=== weather-daemon gestartet (PID=$$, TEST_MODE=${TEST_MODE}) ==="
 /etc/init.d/framework stop >/dev/null 2>&1 || true
 /etc/init.d/powerd stop >/dev/null 2>&1 || true
 wan_off
-sleep 2
+# Falls framework stop den Screen geleert hat, sofort das letzte lokale Bild zeigen,
+# damit das Display waehrend des ersten WLAN-Verbindens nicht weiss bleibt
+if [ -s "$WEATHER_IMG" ]; then
+    eips -g "$WEATHER_IMG" >/dev/null 2>&1 || true
+fi
+sleep 1
 
 if [ "$TEST_MODE" -eq 1 ]; then
     echo "Testmodus: 1. Abruf -> 30s RTC-Schlaf -> 2. Abruf"
