@@ -26,13 +26,34 @@ def resolve_ipv4(host: str, port: int) -> str:
     return host
 
 
+def _store_atomic(ftp: ftplib.FTP, local_path: Path, remote_filename: str) -> None:
+    tmp_filename = f".{remote_filename}.tmp"
+    with local_path.open("rb") as fh:
+        ftp.storbinary(f"STOR {tmp_filename}", fh)
+
+    try:
+        ftp.rename(tmp_filename, remote_filename)
+    except ftplib.error_perm:
+        # Manche FTP-Server erlauben kein Überschreiben per RENAME.
+        try:
+            ftp.delete(remote_filename)
+            ftp.rename(tmp_filename, remote_filename)
+        except ftplib.error_perm:
+            try:
+                ftp.delete(tmp_filename)
+            except ftplib.all_errors:
+                pass
+            with local_path.open("rb") as fh:
+                ftp.storbinary(f"STOR {remote_filename}", fh)
+
+
 def upload_once(
     host: str,
     port: int,
     user: str,
     password: str,
     remote_dir: str,
-    remote_filename: str,
+    files: list[tuple[Path, str]],
     use_tls: bool,
 ) -> None:
     connect_host = resolve_ipv4(host, port)
@@ -48,34 +69,38 @@ def upload_once(
         if remote_dir and remote_dir != ".":
             ftp.cwd(remote_dir)
 
-        tmp_filename = f".{remote_filename}.tmp"
-        with LOCAL_PATH.open("rb") as fh:
-            ftp.storbinary(f"STOR {tmp_filename}", fh)
-
-        try:
-            ftp.rename(tmp_filename, remote_filename)
-        except ftplib.error_perm:
-            # Manche FTP-Server erlauben kein Überschreiben per RENAME.
-            try:
-                ftp.delete(remote_filename)
-                ftp.rename(tmp_filename, remote_filename)
-            except ftplib.error_perm:
-                try:
-                    ftp.delete(tmp_filename)
-                except ftplib.all_errors:
-                    pass
-                with LOCAL_PATH.open("rb") as fh:
-                    ftp.storbinary(f"STOR {remote_filename}", fh)
-
-        print(
-            f"Hochgeladen: {LOCAL_PATH} -> {host} ({connect_host}):{port}"
-            f"{remote_dir.rstrip('/')}/{remote_filename} (TLS={'an' if use_tls else 'aus'})"
-        )
+        for local_path, remote_filename in files:
+            _store_atomic(ftp, local_path, remote_filename)
+            print(
+                f"Hochgeladen: {local_path} -> {host} ({connect_host}):{port}"
+                f"{remote_dir.rstrip('/')}/{remote_filename} (TLS={'an' if use_tls else 'aus'})"
+            )
     finally:
         try:
             ftp.quit()
         except ftplib.all_errors:
             ftp.close()
+
+
+def parse_extra_files(raw: str | None) -> list[tuple[Path, str]]:
+    """Parst optionale Zusatzdateien im Format 'local/path:remote_name,...' (nur existierende)."""
+    extras: list[tuple[Path, str]] = []
+    if not raw:
+        return extras
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            local_s, remote_s = item.split(":", 1)
+            local_p = Path(local_s.strip())
+            remote_n = remote_s.strip()
+        else:
+            local_p = Path(item)
+            remote_n = local_p.name
+        if local_p.is_file() and remote_n:
+            extras.append((local_p, remote_n))
+    return extras
 
 
 def upload_file() -> None:
@@ -90,11 +115,14 @@ def upload_file() -> None:
     remote_filename = (os.getenv("FTP_FILENAME") or "wetter.png").strip()
     use_tls = parse_bool(os.getenv("FTP_USE_TLS"), default=True)
 
+    files_to_upload: list[tuple[Path, str]] = [(LOCAL_PATH, remote_filename)]
+    files_to_upload.extend(parse_extra_files(os.getenv("FTP_EXTRA_FILES")))
+
     retryable_errors = (OSError, *ftplib.all_errors)
     last_err: Exception | None = None
     for attempt in range(1, max(1, MAX_ATTEMPTS) + 1):
         try:
-            upload_once(host, port, user, password, remote_dir, remote_filename, use_tls)
+            upload_once(host, port, user, password, remote_dir, files_to_upload, use_tls)
             return
         except retryable_errors as exc:
             last_err = exc
