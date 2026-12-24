@@ -103,11 +103,30 @@ show_page() {
 }
 
 toggle_page() {
-    if [ "$CURRENT_PAGE" = "wetter" ] && [ -s "$FACT_IMG" ]; then
-        show_page "fact"
+    if [ "$CURRENT_PAGE" = "wetter" ]; then
+        if [ -s "$FACT_IMG" ]; then
+            show_page "fact"
+        else
+            log "Hinweis: fact.png noch nicht vorhanden"
+            eips 1 38 "Wien-Fact wird beim naechsten Update geladen..."
+        fi
     else
         show_page "wetter"
     fi
+}
+
+# /usr/bin/waitforkey liefert "<keycode> 1" beim Druecken und "<keycode> 0" beim Loslassen!
+# Ohne Filter loest 1 Tastendruck zweimal aus (Druecken -> Fact, Loslassen -> sofort zurueck zum Wetter).
+listen_for_keydown() {
+    while true; do
+        EV=$(/usr/bin/waitforkey 2>/dev/null || true)
+        [ -z "$EV" ] && return 1
+        set -- $EV
+        if [ "${2:-}" = "1" ]; then
+            touch "$KEY_FLAG"
+            return 0
+        fi
+    done
 }
 
 wifi_on() {
@@ -323,7 +342,7 @@ sleep_rtc() {
                 [ "$WAIT_USB" -gt "$REMAIN" ] && WAIT_USB="$REMAIN"
                 if [ -x /usr/bin/waitforkey ]; then
                     rm -f "$KEY_FLAG"
-                    (/usr/bin/waitforkey >/dev/null 2>&1 && touch "$KEY_FLAG") &
+                    listen_for_keydown &
                     KEY_PID=$!
                     U_ELAPSED=0
                     while [ "$U_ELAPSED" -lt "$WAIT_USB" ]; do
@@ -340,6 +359,8 @@ sleep_rtc() {
                         rm -f "$KEY_FLAG"
                         log "Tastendruck erkannt (USB aktiv)"
                         toggle_page
+                        # Kurzes Entprellen, damit das Loslassen der Taste ignoriert wird
+                        sleep 1
                     fi
                 else
                     sleep "$WAIT_USB"
@@ -353,11 +374,11 @@ sleep_rtc() {
                 QUICK_FAILS=0
             fi
 
-            # Hintergrund-Tastenlauscher fuer Blaettertasten/Tastatur starten
+            # Hintergrund-Tastenlauscher fuer Blaettertasten/Tastatur starten (nur Key-Down = 1)
             KEY_PID=""
             rm -f "$KEY_FLAG"
             if [ -x /usr/bin/waitforkey ]; then
-                (/usr/bin/waitforkey >/dev/null 2>&1 && touch "$KEY_FLAG") &
+                listen_for_keydown &
                 KEY_PID=$!
             fi
 
