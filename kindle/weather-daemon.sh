@@ -42,7 +42,7 @@ NIGHT_END_HOUR=5      # 05:00 (erstes Morgen-Update um 05:02)
 WAKE_MINUTE_OFFSET=2  # :02 und :32 (2 Minuten nach GitHub Actions :00/:30)
 WIFI_TIMEOUT=105      # Max. Sekunden warten auf WLAN-Verbindung
 LOW_BATT_PCT=10       # Warnung am unteren Rand unter 10% Akku
-RESOLV_BAK="/tmp/wetter_resolv.conf.bak"
+RESOLV_BAK="${WORK_DIR}/resolv.conf.bak"
 FAIL_COUNT=0
 CURRENT_PAGE="wetter"
 
@@ -152,7 +152,7 @@ wifi_on() {
                 /usr/sbin/wancontrol wanoff >/dev/null 2>&1 || true
             fi
         fi
-        if [ "$i" -eq 50 ] || [ "$i" -eq 80 ]; then
+        if [ "$i" -eq 35 ] || [ "$i" -eq 70 ]; then
             log "WLAN noch ohne IP nach ${i}s - kompletter Reset von wifid + ar6000"
             ifconfig wlan0 down 2>/dev/null || true
             if [ -x /etc/init.d/wifid ]; then
@@ -186,31 +186,45 @@ wifi_on() {
         return 1
     fi
 
-    # 2. Kurz warten bis DNS (/etc/resolv.conf) bereit ist; notfalls Backup wiederherstellen
+    # 2. DNS pruefen & reparieren:
+    #    Wichtig: usbnet/auto schreibt oft "nameserver 192.168.2.1" (Mac ohne DNS-Server)
+    #    in /etc/resolv.conf -> fuehrt sonst zu "wget: bad address"!
+    GW="${IP%.*}.1"
     j=0
-    while [ "$j" -lt 6 ]; do
-        if grep -q 'nameserver' /etc/resolv.conf 2>/dev/null; then
+    while [ "$j" -lt 4 ]; do
+        if grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver 192\.168\.2\.' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver 192\.168\.15\.' /etc/resolv.conf 2>/dev/null; then
             break
         fi
         sleep 1
         j=$((j + 1))
     done
-    if ! grep -q 'nameserver' /etc/resolv.conf 2>/dev/null && [ -s "$RESOLV_BAK" ]; then
-        cp "$RESOLV_BAK" /etc/resolv.conf 2>/dev/null || true
-        log "DNS aus Backup wiederhergestellt"
+
+    if ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null || grep -q '^nameserver 192\.168\.2\.' /etc/resolv.conf 2>/dev/null || grep -q '^nameserver 192\.168\.15\.' /etc/resolv.conf 2>/dev/null; then
+        if [ -s "$RESOLV_BAK" ] && ! grep -q '^nameserver 192\.168\.2\.' "$RESOLV_BAK" 2>/dev/null; then
+            cp "$RESOLV_BAK" /etc/resolv.conf 2>/dev/null || true
+            log "DNS aus Backup wiederhergestellt"
+        else
+            printf 'nameserver %s\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n' "$GW" > /etc/resolv.conf 2>/dev/null || true
+            log "DNS auf Router (${GW}) + Fallback gesetzt"
+        fi
     fi
 
-    # 3. Kurz warten bis DNS-Aufloesung/Route fuer den Server wirklich klappt
+    # 3. Kurz pruefen ob Namensaufloesung fuer den Server klappt; falls nicht, Router+Cloudflare/Google DNS erzwingen
+    DNS_OK=0
     k=0
-    while [ "$k" -lt 10 ]; do
+    while [ "$k" -lt 6 ]; do
         if ping -c 1 -W 2 wetter.thomas-prenner.at >/dev/null 2>&1; then
-            return 0
+            DNS_OK=1
+            break
+        fi
+        if [ "$k" -eq 2 ]; then
+            printf 'nameserver %s\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n' "$GW" > /etc/resolv.conf 2>/dev/null || true
+            log "DNS-Fallback aktiviert (${GW}, 1.1.1.1)"
         fi
         sleep 1
         k=$((k + 1))
     done
 
-    # Auch wenn ICMP geblockt waere, mit aktiver IP + DNS trotzdem versuchen
     return 0
 }
 
@@ -443,7 +457,7 @@ sleep_rtc() {
 run_cycle() {
     log "Starte Update-Zyklus"
     if wifi_on; then
-        if grep -q 'nameserver' /etc/resolv.conf 2>/dev/null; then
+        if grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver 192\.168\.2\.' /etc/resolv.conf 2>/dev/null; then
             cp /etc/resolv.conf "$RESOLV_BAK" 2>/dev/null || true
         fi
         if "$UPDATE_SCRIPT" --force >> "$LOG_FILE" 2>&1; then
