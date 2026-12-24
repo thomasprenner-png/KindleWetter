@@ -1,17 +1,22 @@
 #!/bin/sh
-# Stromsparender Deep-Sleep-Daemon (rtcwake / Suspend-to-RAM) fuer Kindle Keyboard (Kindle 3).
+# Stromsparender Deep-Sleep-Daemon (RTC / Suspend-to-RAM) fuer Kindle Keyboard (Kindle 3).
 # Ablageort auf dem Kindle: /mnt/us/wetter/weather-daemon.sh
 #
 # Funktionsweise:
-# - Stoppt Amazon-UI (framework) und powerd, damit nichts ueber das Wetterbild zeichnet.
-# - Schaltet WLAN nur kurz fuer den Bildabruf ein, zeigt das PNG via update-weather.sh an,
-#   schaltet WLAN wieder aus und legt den Kindle bis zum naechsten Termin per RTC in Deep-Sleep.
-# - Aktualisiert tagsueber jeweils um :02 und :32 (passend zum GitHub-Actions-Takt :00/:30).
-# - Nachtruhe: Nach dem 23:32-Update schlaeft der Kindle durch bis 05:02 Uhr morgens.
+# - Stoppt Amazon-UI (framework), powerd und das 3G-Modem (wand / wancontrol wanoff).
+# - Schaltet WLAN nur kurz fuer den Bildabruf ein, zeigt wetter.png an, laedt 1x taeglich
+#   auch fact.png ("Heute in Wien") lokal mit herunter, entlaedt WLAN und legt den Kindle
+#   per mxc_rtc.0 bis zum naechsten Termin in echten Deep-Sleep.
+# - Tastendruck / Power-Schalter im Deep-Sleep schaltet sofort (offline, <1s) zwischen
+#   Wetter <-> "Heute in Wien" um; beim naechsten Wetter-Update geht es automatisch zurueck
+#   auf das Wetterbild.
+# - Bei angestecktem USB-Kabel (Mac/PC) wird der Deep-Sleep pausiert, damit ssh kindle
+#   jederzeit sofort funktioniert; nach dem Abziehen faellt er automatisch in Deep-Sleep.
+# - Aktualisiert tagsueber jeweils um :02 und :32; Nachtruhe von 23:32 bis 05:02 Uhr.
 #
 # Benutzung:
 #   /mnt/us/wetter/weather-daemon.sh --test   # 1 Durchlauf + 30 Sek. RTC-Schlaf zum Testen
-#   /mnt/us/wetter/weather-daemon.sh </dev/null >/dev/null 2>&1 &   # Dauerbetrieb
+#   (trap '' HUP; sleep 5; /mnt/us/wetter/weather-daemon.sh) </dev/null >/dev/null 2>&1 &
 #
 # Beenden:
 #   touch /mnt/us/wetter/STOP   (oder Kindle neu starten / Power-Schalter 15 Sek. halten)
@@ -25,9 +30,12 @@ export TZ="CET-1CEST,M3.5.0/2,M10.5.0/3"
 
 WORK_DIR="/mnt/us/wetter"
 UPDATE_SCRIPT="${WORK_DIR}/update-weather.sh"
+WEATHER_IMG="${WORK_DIR}/wetter.png"
+FACT_IMG="${WORK_DIR}/fact.png"
 STOP_FILE="${WORK_DIR}/STOP"
 LOG_FILE="${WORK_DIR}/weather.log"
 PID_FILE="/tmp/weather-daemon.pid"
+KEY_FLAG="/tmp/weather-key.flag"
 
 NIGHT_START_HOUR=0    # 00:00
 NIGHT_END_HOUR=5      # 05:00 (erstes Morgen-Update um 05:02)
@@ -36,6 +44,7 @@ WIFI_TIMEOUT=105      # Max. Sekunden warten auf WLAN-Verbindung
 LOW_BATT_PCT=10       # Warnung am unteren Rand unter 10% Akku
 RESOLV_BAK="/tmp/wetter_resolv.conf.bak"
 FAIL_COUNT=0
+CURRENT_PAGE="wetter"
 
 TEST_MODE=0
 if [ "${1:-}" = "--test" ]; then
@@ -52,14 +61,52 @@ log() {
     fi
 }
 
+is_usb_connected() {
+    # Auf Kindle 3 (luigi) meldet fsl-usb2-udc/connected "1", sobald ein USB-Host (Mac/PC) dransteckt.
+    if [ -r /sys/devices/platform/fsl-usb2-udc/connected ]; then
+        CONN=$(cat /sys/devices/platform/fsl-usb2-udc/connected 2>/dev/null || echo 0)
+        [ "$CONN" = "1" ] && return 0
+    fi
+    return 1
+}
+
 wan_off() {
     # Auf 3G-Modellen (z. B. B00A / k3gb) 3G-Modem komplett abschalten:
     # spart massiv Strom und verhindert, dass fsl-ehci den Deep-Sleep abbricht!
+    # Wichtig: BusyBox /bin/sh am Kindle 3 kennt kein "command -v" -> direkte Pfade nutzen!
     if [ -x /etc/init.d/wand ]; then
         /etc/init.d/wand stop >/dev/null 2>&1 || true
     fi
-    if command -v wancontrol >/dev/null 2>&1; then
-        wancontrol wanoff >/dev/null 2>&1 || true
+    if [ -x /usr/sbin/wancontrol ]; then
+        /usr/sbin/wancontrol wanoff >/dev/null 2>&1 || true
+    fi
+    if [ -w /sys/devices/platform/fsl-ehci.0/usb1/power/wakeup ]; then
+        echo disabled > /sys/devices/platform/fsl-ehci.0/usb1/power/wakeup 2>/dev/null || true
+    fi
+}
+
+show_page() {
+    TARGET="$1"
+    if [ "$TARGET" = "fact" ] && [ -s "$FACT_IMG" ]; then
+        eips -c
+        eips -c
+        eips -g "$FACT_IMG"
+        CURRENT_PAGE="fact"
+        log "Zeige Seite: Heute in Wien (fact.png)"
+    elif [ -s "$WEATHER_IMG" ]; then
+        eips -c
+        eips -c
+        eips -g "$WEATHER_IMG"
+        CURRENT_PAGE="wetter"
+        log "Zeige Seite: Wetter (wetter.png)"
+    fi
+}
+
+toggle_page() {
+    if [ "$CURRENT_PAGE" = "wetter" ] && [ -s "$FACT_IMG" ]; then
+        show_page "fact"
+    else
+        show_page "wetter"
     fi
 }
 
@@ -79,11 +126,11 @@ wifi_on() {
     i=0
     GOT_IP=0
     while [ "$i" -lt "$WIFI_TIMEOUT" ]; do
-        if [ $((i % 10)) -eq 0 ] && command -v lipc-set-prop >/dev/null 2>&1; then
-            lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
-            lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
-            if command -v wancontrol >/dev/null 2>&1; then
-                wancontrol wanoff >/dev/null 2>&1 || true
+        if [ $((i % 10)) -eq 0 ] && [ -x /usr/bin/lipc-set-prop ]; then
+            /usr/bin/lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
+            /usr/bin/lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
+            if [ -x /usr/sbin/wancontrol ]; then
+                /usr/sbin/wancontrol wanoff >/dev/null 2>&1 || true
             fi
         fi
         if [ "$i" -eq 50 ] || [ "$i" -eq 80 ]; then
@@ -149,9 +196,9 @@ wifi_on() {
 }
 
 wifi_off() {
-    if command -v lipc-set-prop >/dev/null 2>&1; then
-        lipc-set-prop com.lab126.wifid enable 0 2>/dev/null || true
-        lipc-set-prop com.lab126.cmd wirelessEnable 0 2>/dev/null || true
+    if [ -x /usr/bin/lipc-set-prop ]; then
+        /usr/bin/lipc-set-prop com.lab126.wifid enable 0 2>/dev/null || true
+        /usr/bin/lipc-set-prop com.lab126.cmd wirelessEnable 0 2>/dev/null || true
     fi
     sleep 2
     # Kindle 3: ar6000-Treiber blockiert sonst "echo mem > /sys/power/state" (-16 EBUSY)
@@ -182,14 +229,20 @@ wifi_off() {
 
 check_battery() {
     BATT_RAW=""
-    if command -v gasgauge-info >/dev/null 2>&1; then
-        BATT_RAW=$(gasgauge-info -s 2>/dev/null || gasgauge-info -c 2>/dev/null || true)
-    elif [ -r /sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity ]; then
-        BATT_RAW=$(cat /sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity 2>/dev/null || true)
+    BATT_MAH=""
+    if [ -x /usr/bin/gasgauge-info ]; then
+        BATT_RAW=$(/usr/bin/gasgauge-info -s 2>/dev/null || true)
+        BATT_MAH=$(/usr/bin/gasgauge-info -m 2>/dev/null || true)
+    elif [ -r /sys/devices/system/luigi_battery/luigi_battery0/battery_capacity ]; then
+        BATT_RAW=$(cat /sys/devices/system/luigi_battery/luigi_battery0/battery_capacity 2>/dev/null || true)
     fi
     BATT_NUM=$(printf '%s' "$BATT_RAW" | tr -dc '0-9')
     if [ -n "$BATT_NUM" ]; then
-        log "Akku: ${BATT_NUM}%"
+        if [ -n "$BATT_MAH" ]; then
+            log "Akku: ${BATT_NUM}% (${BATT_MAH})"
+        else
+            log "Akku: ${BATT_NUM}%"
+        fi
         if [ "$BATT_NUM" -le "$LOW_BATT_PCT" ]; then
             eips 1 38 "Akku schwach (${BATT_NUM}%) - bitte laden"
         fi
@@ -243,19 +296,69 @@ sleep_rtc() {
     SEC="$1"
     T_DEADLINE=$(($(date '+%s') + SEC))
     sync
-    sleep 3
+    sleep 2
 
-    # 1. Kindle 3 (Kindle Keyboard) natives Interface: mxc_rtc.0/wakeup_enable (relative Sekunden)
-    #    Wichtig: Falls ein einzelner Suspend-Versuch nach 2-4s vorzeitig abbricht (z. B. Bus noch aktiv
-    #    oder USB kurz angesteckt), NICHT stundenlang wach per "sleep" warten, sondern erneut in
-    #    echten Deep-Sleep legen!
     if [ -w /sys/devices/platform/mxc_rtc.0/wakeup_enable ]; then
         QUICK_FAILS=0
+        USB_LOGGED=0
         while true; do
+            if [ -f "$STOP_FILE" ]; then
+                return 0
+            fi
+
             NOW_TS=$(date '+%s')
             REMAIN=$((T_DEADLINE - NOW_TS))
             if [ "$REMAIN" -le 5 ]; then
                 return 0
+            fi
+
+            # USB-Host (Mac/PC) angeschlossen? Deep-Sleep pausieren, damit ssh kindle sofort klappt!
+            # Gleichzeitig auf Tastendruck horchen, damit man auch am Kabel blaettern testen kann.
+            if is_usb_connected; then
+                if [ "$USB_LOGGED" -eq 0 ]; then
+                    log "USB verbunden - pausiere Deep-Sleep (SSH erreichbar)"
+                    USB_LOGGED=1
+                fi
+                WAIT_USB=10
+                [ "$WAIT_USB" -gt "$REMAIN" ] && WAIT_USB="$REMAIN"
+                if [ -x /usr/bin/waitforkey ]; then
+                    rm -f "$KEY_FLAG"
+                    (/usr/bin/waitforkey >/dev/null 2>&1 && touch "$KEY_FLAG") &
+                    KEY_PID=$!
+                    U_ELAPSED=0
+                    while [ "$U_ELAPSED" -lt "$WAIT_USB" ]; do
+                        if [ -f "$STOP_FILE" ] || [ -f "$KEY_FLAG" ] || ! is_usb_connected; then
+                            break
+                        fi
+                        sleep 1
+                        U_ELAPSED=$((U_ELAPSED + 1))
+                    done
+                    killall waitforkey 2>/dev/null || true
+                    kill "$KEY_PID" 2>/dev/null || true
+                    wait "$KEY_PID" 2>/dev/null || true
+                    if [ -f "$KEY_FLAG" ]; then
+                        rm -f "$KEY_FLAG"
+                        log "Tastendruck erkannt (USB aktiv)"
+                        toggle_page
+                    fi
+                else
+                    sleep "$WAIT_USB"
+                fi
+                continue
+            fi
+
+            if [ "$USB_LOGGED" -eq 1 ]; then
+                log "USB getrennt - gehe wieder in Deep-Sleep"
+                USB_LOGGED=0
+                QUICK_FAILS=0
+            fi
+
+            # Hintergrund-Tastenlauscher fuer Blaettertasten/Tastatur starten
+            KEY_PID=""
+            rm -f "$KEY_FLAG"
+            if [ -x /usr/bin/waitforkey ]; then
+                (/usr/bin/waitforkey >/dev/null 2>&1 && touch "$KEY_FLAG") &
+                KEY_PID=$!
             fi
 
             log "Deep-Sleep per mxc_rtc.0 fuer ${REMAIN}s"
@@ -266,32 +369,52 @@ sleep_rtc() {
             T_WAKE=$(date '+%s')
             SLEPT=$((T_WAKE - T_TRY))
             REMAIN_AFTER=$((T_DEADLINE - T_WAKE))
+
+            # Kurz (1s) warten, damit waitforkey ein eventuelles Tasten-Event verarbeiten kann
+            sleep 1
+            if [ -n "$KEY_PID" ]; then
+                killall waitforkey 2>/dev/null || true
+                kill "$KEY_PID" 2>/dev/null || true
+                wait "$KEY_PID" 2>/dev/null || true
+            fi
+
             log "Nach Suspend aufgewacht (geschlafen: ${SLEPT}s, Rest: ${REMAIN_AFTER}s)"
 
-            if [ "$REMAIN_AFTER" -le 5 ]; then
+            if [ -f "$STOP_FILE" ] || [ "$REMAIN_AFTER" -le 5 ]; then
+                rm -f "$KEY_FLAG"
                 return 0
             fi
 
-            if [ "$SLEPT" -lt 10 ]; then
-                QUICK_FAILS=$((QUICK_FAILS + 1))
-                wan_off
-                if [ "$QUICK_FAILS" -le 4 ]; then
-                    # Kurze Beruhigungspause fuer SDIO/USB-Bus, dann sofort erneut Deep-Sleep versuchen
-                    WAIT_CHUNK=6
-                else
-                    # Wahrscheinlich USB-Kabel am Mac/Lader aktiv: in 60s-Schritten pruefen,
-                    # damit er nach Abziehen des Kabels sofort in echten Deep-Sleep faellt!
-                    WAIT_CHUNK=60
-                fi
-                [ "$WAIT_CHUNK" -gt "$REMAIN_AFTER" ] && WAIT_CHUNK="$REMAIN_AFTER"
-                sleep "$WAIT_CHUNK"
-            else
-                QUICK_FAILS=0
+            # Falls durch Anstecken des USB-Kabels geweckt -> nicht blaettern, sondern oben USB-Pause nutzen
+            if is_usb_connected; then
+                rm -f "$KEY_FLAG"
+                continue
             fi
+
+            # Tastendruck (waitforkey) ODER Power-Schalter (echter vorzeitiger Wake nach >= 3s Schlaf) -> Seite wechseln!
+            if [ -f "$KEY_FLAG" ] || [ "$SLEPT" -ge 3 ]; then
+                rm -f "$KEY_FLAG"
+                QUICK_FAILS=0
+                log "Weck-Tastendruck erkannt - schalte Seite um"
+                toggle_page
+                sleep 1
+                continue
+            fi
+
+            # Sonst: Suspend brach nach <3s ab (z. B. Bus noch nicht ruhig) -> NICHT blaettern, bald erneut schlafen
+            QUICK_FAILS=$((QUICK_FAILS + 1))
+            wan_off
+            if [ "$QUICK_FAILS" -le 4 ]; then
+                WAIT_CHUNK=6
+            else
+                WAIT_CHUNK=60
+            fi
+            [ "$WAIT_CHUNK" -gt "$REMAIN_AFTER" ] && WAIT_CHUNK="$REMAIN_AFTER"
+            sleep "$WAIT_CHUNK"
         done
     fi
 
-    # 2. Fallback ohne mxc_rtc.0
+    # Fallback ohne mxc_rtc.0
     log "Kein mxc_rtc.0-Interface gefunden - normaler sleep fuer ${SEC}s"
     sleep "$SEC"
 }
@@ -304,6 +427,7 @@ run_cycle() {
         fi
         if "$UPDATE_SCRIPT" --force >> "$LOG_FILE" 2>&1; then
             log "Wetterbild erfolgreich aktualisiert"
+            CURRENT_PAGE="wetter"
             FAIL_COUNT=0
         else
             FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -332,7 +456,7 @@ if [ -f "$PID_FILE" ]; then
 fi
 echo "$$" > "$PID_FILE"
 
-rm -f "$STOP_FILE"
+rm -f "$STOP_FILE" "$KEY_FLAG"
 log "=== weather-daemon gestartet (PID=$$, TEST_MODE=${TEST_MODE}) ==="
 
 # Amazon-Oberflaeche, Power-Daemon & 3G-Modem stoppen
