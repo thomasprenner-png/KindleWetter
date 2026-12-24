@@ -19,6 +19,7 @@
 set -u
 trap '' HUP
 
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 # Europaeische Zeitzone (Wien, inkl. Sommer-/Winterzeit) fuer korrekte Nachtruhe
 export TZ="CET-1CEST,M3.5.0/2,M10.5.0/3"
 
@@ -51,6 +52,17 @@ log() {
     fi
 }
 
+wan_off() {
+    # Auf 3G-Modellen (z. B. B00A / k3gb) 3G-Modem komplett abschalten:
+    # spart massiv Strom und verhindert, dass fsl-ehci den Deep-Sleep abbricht!
+    if [ -x /etc/init.d/wand ]; then
+        /etc/init.d/wand stop >/dev/null 2>&1 || true
+    fi
+    if command -v wancontrol >/dev/null 2>&1; then
+        wancontrol wanoff >/dev/null 2>&1 || true
+    fi
+}
+
 wifi_on() {
     if ! lsmod 2>/dev/null | grep -q '^ar6000 '; then
         modprobe ar6000 >/dev/null 2>&1 || true
@@ -62,13 +74,17 @@ wifi_on() {
     fi
 
     # 1. Warten bis wlan0 eine echte IPv4-Adresse hat (nicht 169.254.x.x)
-    #    Alle 10s LIPC erneut anstossen, falls wifid beim ersten Aufruf noch nicht bereit war
+    #    wand ist gestoppt + wanoff aktiv, sodass wirelessEnable 1 nur WLAN weckt und 3G aus bleibt
+    wan_off
     i=0
     GOT_IP=0
     while [ "$i" -lt "$WIFI_TIMEOUT" ]; do
         if [ $((i % 10)) -eq 0 ] && command -v lipc-set-prop >/dev/null 2>&1; then
             lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
             lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
+            if command -v wancontrol >/dev/null 2>&1; then
+                wancontrol wanoff >/dev/null 2>&1 || true
+            fi
         fi
         if [ "$i" -eq 50 ] || [ "$i" -eq 80 ]; then
             log "WLAN noch ohne IP nach ${i}s - kompletter Reset von wifid + ar6000"
@@ -156,6 +172,7 @@ wifi_off() {
         rmmod ar6000 2>/dev/null || true
         i=$((i + 1))
     done
+    wan_off
     if lsmod 2>/dev/null | grep -q '^ar6000 '; then
         log "Warnung: ar6000 konnte nicht entladen werden"
     else
@@ -224,61 +241,58 @@ calc_sleep_seconds() {
 
 sleep_rtc() {
     SEC="$1"
+    T_DEADLINE=$(($(date '+%s') + SEC))
     sync
-    sleep 1
-    T_START=$(date '+%s')
+    sleep 3
 
     # 1. Kindle 3 (Kindle Keyboard) natives Interface: mxc_rtc.0/wakeup_enable (relative Sekunden)
+    #    Wichtig: Falls ein einzelner Suspend-Versuch nach 2-4s vorzeitig abbricht (z. B. Bus noch aktiv
+    #    oder USB kurz angesteckt), NICHT stundenlang wach per "sleep" warten, sondern erneut in
+    #    echten Deep-Sleep legen!
     if [ -w /sys/devices/platform/mxc_rtc.0/wakeup_enable ]; then
-        log "Deep-Sleep per mxc_rtc.0 fuer ${SEC}s"
-        echo 0 > /sys/devices/platform/mxc_rtc.0/wakeup_enable 2>/dev/null || true
-        if echo "$SEC" > /sys/devices/platform/mxc_rtc.0/wakeup_enable 2>/dev/null; then
-            { echo mem > /sys/power/state; } 2>> "$LOG_FILE" || true
-            T_END=$(date '+%s')
-            ELAPSED=$((T_END - T_START))
-            log "Nach Suspend aufgewacht (vergangen: ${ELAPSED}s von ${SEC}s)"
-            # Falls Kernel Suspend abgelehnt hat (z.B. USB angesteckt), Restzeit normal warten
-            REMAIN=$((SEC - ELAPSED))
-            if [ "$REMAIN" -gt 5 ]; then
-                log "Suspend vorzeitig beendet (USB aktiv?) - warte Restzeit ${REMAIN}s"
-                sleep "$REMAIN"
-            fi
-            return 0
-        fi
-    fi
-
-    # 2. Fallback: rtcwake-Binary
-    if command -v rtcwake >/dev/null 2>&1; then
-        RTC_DEV="${RTC_DEV:-/dev/rtc1}"
-        [ -e "$RTC_DEV" ] || RTC_DEV="/dev/rtc0"
-        log "Deep-Sleep per rtcwake (${RTC_DEV}) fuer ${SEC}s"
-        if rtcwake -d "$RTC_DEV" -m mem -s "$SEC" >> "$LOG_FILE" 2>&1; then
-            return 0
-        fi
-        log "Warnung: rtcwake fehlgeschlagen, versuche sysfs-Fallback"
-    fi
-
-    # 3. Fallback: Sysfs wakealarm + Suspend-to-RAM
-    WAKE_EPOCH=$(($(date '+%s') + SEC))
-    for WAKE_NODE in /sys/class/rtc/rtc1/wakealarm /sys/class/rtc/rtc0/wakealarm; do
-        if [ -w "$WAKE_NODE" ]; then
-            log "Deep-Sleep per ${WAKE_NODE} fuer ${SEC}s"
-            echo 0 > "$WAKE_NODE" 2>/dev/null || true
-            if echo "$WAKE_EPOCH" > "$WAKE_NODE" 2>/dev/null; then
-                { echo mem > /sys/power/state; } 2>> "$LOG_FILE" || true
-                T_END=$(date '+%s')
-                ELAPSED=$((T_END - T_START))
-                REMAIN=$((SEC - ELAPSED))
-                if [ "$REMAIN" -gt 5 ]; then
-                    sleep "$REMAIN"
-                fi
+        QUICK_FAILS=0
+        while true; do
+            NOW_TS=$(date '+%s')
+            REMAIN=$((T_DEADLINE - NOW_TS))
+            if [ "$REMAIN" -le 5 ]; then
                 return 0
             fi
-        fi
-    done
 
-    # 4. Fallback ohne Hardware-Suspend
-    log "Kein RTC-Wake-Interface gefunden - normaler sleep fuer ${SEC}s"
+            log "Deep-Sleep per mxc_rtc.0 fuer ${REMAIN}s"
+            T_TRY=$(date '+%s')
+            echo 0 > /sys/devices/platform/mxc_rtc.0/wakeup_enable 2>/dev/null || true
+            echo "$REMAIN" > /sys/devices/platform/mxc_rtc.0/wakeup_enable 2>/dev/null || true
+            { echo mem > /sys/power/state; } 2>> "$LOG_FILE" || true
+            T_WAKE=$(date '+%s')
+            SLEPT=$((T_WAKE - T_TRY))
+            REMAIN_AFTER=$((T_DEADLINE - T_WAKE))
+            log "Nach Suspend aufgewacht (geschlafen: ${SLEPT}s, Rest: ${REMAIN_AFTER}s)"
+
+            if [ "$REMAIN_AFTER" -le 5 ]; then
+                return 0
+            fi
+
+            if [ "$SLEPT" -lt 10 ]; then
+                QUICK_FAILS=$((QUICK_FAILS + 1))
+                wan_off
+                if [ "$QUICK_FAILS" -le 4 ]; then
+                    # Kurze Beruhigungspause fuer SDIO/USB-Bus, dann sofort erneut Deep-Sleep versuchen
+                    WAIT_CHUNK=6
+                else
+                    # Wahrscheinlich USB-Kabel am Mac/Lader aktiv: in 60s-Schritten pruefen,
+                    # damit er nach Abziehen des Kabels sofort in echten Deep-Sleep faellt!
+                    WAIT_CHUNK=60
+                fi
+                [ "$WAIT_CHUNK" -gt "$REMAIN_AFTER" ] && WAIT_CHUNK="$REMAIN_AFTER"
+                sleep "$WAIT_CHUNK"
+            else
+                QUICK_FAILS=0
+            fi
+        done
+    fi
+
+    # 2. Fallback ohne mxc_rtc.0
+    log "Kein mxc_rtc.0-Interface gefunden - normaler sleep fuer ${SEC}s"
     sleep "$SEC"
 }
 
@@ -321,9 +335,10 @@ echo "$$" > "$PID_FILE"
 rm -f "$STOP_FILE"
 log "=== weather-daemon gestartet (PID=$$, TEST_MODE=${TEST_MODE}) ==="
 
-# Amazon-Oberflaeche & Power-Daemon stoppen (verhindert Bildschirmschoner/Overlays)
+# Amazon-Oberflaeche, Power-Daemon & 3G-Modem stoppen
 /etc/init.d/framework stop >/dev/null 2>&1 || true
 /etc/init.d/powerd stop >/dev/null 2>&1 || true
+wan_off
 sleep 2
 
 if [ "$TEST_MODE" -eq 1 ]; then
