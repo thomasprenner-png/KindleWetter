@@ -36,8 +36,21 @@ mkdir -p "$WORK_DIR"
 
 rm -f "$TMP_IMG" "${WORK_DIR}/wetter.png.tmp"
 
-# Bild herunterladen (BusyBox wget am Kindle 3 kennt kein -T; Timestamp verhindert Proxy-Caching)
-if wget -q -O "$TMP_IMG" "${IMAGE_URL}?t=$(date +%s)"; then
+# Bild mit hartem 25-Sekunden-Watchdog herunterladen
+# (BusyBox wget am Kindle 3 kennt kein -T und kann sonst bei halboffener Verbindung ewig haengen!)
+wget -q -O "$TMP_IMG" "${IMAGE_URL}?t=$(date +%s)" &
+WGET_PID=$!
+W_ELAPSED=0
+while kill -0 "$WGET_PID" 2>/dev/null; do
+    if [ "$W_ELAPSED" -ge 25 ]; then
+        kill -9 "$WGET_PID" 2>/dev/null || true
+        break
+    fi
+    sleep 1
+    W_ELAPSED=$((W_ELAPSED + 1))
+done
+
+if wait "$WGET_PID" 2>/dev/null && [ -s "$TMP_IMG" ]; then
     # Pruefen, ob wirklich eine PNG-Datei geliefert wurde (Bytes 2-4 = "PNG")
     MAGIC=$(dd if="$TMP_IMG" bs=1 skip=1 count=3 2>/dev/null)
     if [ "$MAGIC" = "PNG" ]; then
