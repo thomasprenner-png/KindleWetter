@@ -66,15 +66,15 @@ jobs:
         id: check
         run: |
           if [ "${{ steps.ftp.outcome }}" = "success" ]; then
-            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+            echo "uploaded=UPLOAD_OK" >> "$GITHUB_OUTPUT"
           else
-            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+            echo "uploaded=UPLOAD_FAIL" >> "$GITHUB_OUTPUT"
             echo "Runner 1 konnte FTP nicht erreichen (z. B. AWS-Runner-IP von Easyname geblockt) – wechsle auf frischen Runner 2."
           fi
 
   retry-runner-2:
     needs: [build-and-upload]
-    if: needs.build-and-upload.outputs.uploaded != 'true'
+    if: needs.build-and-upload.outputs.uploaded != 'UPLOAD_OK'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -122,15 +122,15 @@ jobs:
         id: check
         run: |
           if [ "${{ steps.ftp.outcome }}" = "success" ]; then
-            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+            echo "uploaded=UPLOAD_OK" >> "$GITHUB_OUTPUT"
           else
-            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+            echo "uploaded=UPLOAD_FAIL" >> "$GITHUB_OUTPUT"
             echo "Runner 2 konnte FTP ebenfalls nicht erreichen – letzter Versuch auf frischem Runner 3."
           fi
 
   retry-runner-3:
     needs: [build-and-upload, retry-runner-2]
-    if: needs.build-and-upload.outputs.uploaded != 'true' && needs.retry-runner-2.outputs.uploaded != 'true'
+    if: needs.build-and-upload.outputs.uploaded != 'UPLOAD_OK' && needs.retry-runner-2.outputs.uploaded != 'UPLOAD_OK'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
