@@ -9,6 +9,7 @@ from pathlib import Path
 
 LOCAL_PATH = Path(os.getenv("LOCAL_IMAGE_PATH", "output/wetter.png"))
 MAX_ATTEMPTS = int(os.getenv("FTP_RETRIES", "4"))
+CONNECT_TIMEOUT = int(os.getenv("FTP_TIMEOUT", "15"))
 
 
 def parse_bool(value: str | None, default: bool = True) -> bool:
@@ -36,7 +37,7 @@ def upload_once(
 ) -> None:
     connect_host = resolve_ipv4(host, port)
     ftp: ftplib.FTP = ftplib.FTP_TLS() if use_tls else ftplib.FTP()
-    ftp.connect(host=connect_host, port=port, timeout=25)
+    ftp.connect(host=connect_host, port=port, timeout=CONNECT_TIMEOUT)
     # Original-Hostname für TLS-Zertifikatsprüfung / SNI beibehalten
     ftp.host = host
     try:
@@ -89,17 +90,18 @@ def upload_file() -> None:
     remote_filename = (os.getenv("FTP_FILENAME") or "wetter.png").strip()
     use_tls = parse_bool(os.getenv("FTP_USE_TLS"), default=True)
 
+    retryable_errors = (OSError, *ftplib.all_errors)
     last_err: Exception | None = None
     for attempt in range(1, max(1, MAX_ATTEMPTS) + 1):
         try:
             upload_once(host, port, user, password, remote_dir, remote_filename, use_tls)
             return
-        except (OSError, ftplib.all_errors) as exc:
+        except retryable_errors as exc:
             last_err = exc
             if attempt < MAX_ATTEMPTS:
-                wait_s = attempt * 5
+                wait_s = attempt * 4
                 print(
-                    f"FTP-Versuch {attempt}/{MAX_ATTEMPTS} fehlgeschlagen ({exc}) – "
+                    f"FTP-Versuch {attempt}/{MAX_ATTEMPTS} fehlgeschlagen ({type(exc).__name__}: {exc}) – "
                     f"warte {wait_s}s...",
                     file=sys.stderr,
                 )
