@@ -638,7 +638,7 @@ def resolve_outfit_advice(
     )
 
 
-def _parse_llm_morning_json(raw: str) -> tuple[str | None, str | None, str | None, int | None]:
+def _parse_llm_morning_json(raw: str) -> tuple[str | None, str | None]:
     raw = raw.strip()
     match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
     if match:
@@ -646,16 +646,12 @@ def _parse_llm_morning_json(raw: str) -> tuple[str | None, str | None, str | Non
             obj = json.loads(match.group(0))
             greeting = obj.get("greeting")
             outfit = obj.get("outfit")
-            news = obj.get("good_news")
-            idx_raw = obj.get("news_index")
-            idx = int(idx_raw) if idx_raw is not None else None
             g_clean = _sanitize_greeting(str(greeting)) if greeting else None
             o_clean = _clean_text(str(outfit), max_len=245) if outfit else None
-            n_clean = _clean_text(str(news), max_len=115) if news else None
-            return g_clean, o_clean, n_clean, idx
+            return g_clean, o_clean
         except Exception:
             pass
-    return _sanitize_greeting(raw), None, None, None
+    return _sanitize_greeting(raw), None
 
 
 def _fetch_llm_morning_content(
@@ -670,38 +666,29 @@ def _fetch_llm_morning_content(
     precip_prob: float | None,
     precip_mm: float,
     period_summary: str,
-    headlines: list[tuple[str, str]],
-) -> tuple[str | None, str | None, str | None, int | None]:
+) -> tuple[str | None, str | None]:
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not gemini_key and not openai_key:
-        return None, None, None, None
+        return None, None
 
     weekday = WEEKDAYS[now.weekday()]
     date_str = now.strftime("%d.%m.%Y")
     rain_info = f"{round(precip_prob)}% Regenwahrscheinlichkeit, {fmt_mm(precip_mm)}" if precip_prob is not None else fmt_mm(precip_mm)
     umbrella_hint = {"ja": "Ja", "evtl": "Eventuell", "nein": "Nein"}[umbrella]
-    news_block = (
-        "\n".join(f"[{i}] {h}" for i, (h, _) in enumerate(headlines[:6]))
-        if headlines
-        else "(keine aktuellen Schlagzeilen geladen)"
-    )
 
     prompt = (
-        f"Du erstellst drei kurze deutsche Texte für ein E-Ink-Morgendisplay in {CITY}.\n"
+        f"Du erstellst zwei kurze deutsche Texte für ein E-Ink-Morgendisplay in {CITY}.\n"
         f"Heute: {weekday}, {date_str}. Wetter: {cond_text}, {round(t_min)}° bis {round(t_max)}° (gefühlt {round(cur_feels)}°), "
         f"Wind {round(cur_wind)} km/h (Böen {round(cur_gust)} km/h), {rain_info}. Schirm: {umbrella_hint}.\n"
-        f"Tagesverlauf: {period_summary}.\n"
-        f"Aktuelle gute Nachrichten aus dem RSS-Feed:\n{news_block}\n\n"
-        f"Antworte AUSSCHLIESSLICH als kompaktes JSON-Objekt mit genau vier Feldern:\n"
-        f'{{"greeting": "...", "outfit": "...", "good_news": "...", "news_index": 0}}\n'
+        f"Tagesverlauf: {period_summary}.\n\n"
+        f"Antworte AUSSCHLIESSLICH als kompaktes JSON-Objekt mit genau zwei Feldern:\n"
+        f'{{"greeting": "...", "outfit": "..."}}\n'
         f"Regeln:\n"
-        f"1. greeting: Beginnt EXAKT mit '{MORNING_PREFIX} ', genau 1 warmer, positiver Satz in der Du-Form (40–65 Zeichen).\n"
+        f"1. greeting: Beginnt EXAKT mit '{MORNING_PREFIX} ', genau 1 warmer, positiver Satz in der Du-Form (40–72 Zeichen).\n"
         f"2. outfit: Konkreter Kleidungs- und Regenschirm-Tipp in der Du-Form in 2–3 kurzen, abgeschlossenen Sätzen "
         f"(120–185 Zeichen): was man anziehen sollte (z. B. Winterjacke, Schal, Zwiebellook, Schuhe) und ob/wann ein Regenschirm nötig ist.\n"
-        f"3. good_news: Wähle die erfreulichste echte Schlagzeile aus der Liste oben, gib deren Nummer in news_index an "
-        f"und übersetze/fasse sie in 1 klarem, positivem deutschem Satz zusammen (max. 74 Zeichen, OHNE Präfix 'Gute Nachricht:').\n"
-        f"4. Echte deutsche Umlaute (ä, ö, ü, ß – niemals ae/oe/ue!), KEINE Emojis, KEIN Markdown."
+        f"3. Echte deutsche Umlaute (ä, ö, ü, ß – niemals ae/oe/ue!), KEINE Emojis, KEIN Markdown."
     )
 
     try:
@@ -714,7 +701,7 @@ def _fetch_llm_morning_content(
                     "contents": [{"parts": [{"text": prompt}]}],
                     "generationConfig": {
                         "temperature": 0.7,
-                        "maxOutputTokens": 420,
+                        "maxOutputTokens": 340,
                     },
                 },
                 timeout=15,
@@ -735,7 +722,7 @@ def _fetch_llm_morning_content(
                     "model": OPENAI_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.7,
-                    "max_tokens": 300,
+                    "max_tokens": 260,
                 },
                 timeout=15,
             )
@@ -748,7 +735,7 @@ def _fetch_llm_morning_content(
     except Exception as exc:
         print(f"LLM-Abruf fehlgeschlagen ({exc}): nutze Fallback-Nachricht", file=sys.stderr)
 
-    return None, None, None, None
+    return None, None
 
 
 def _fallback_morning_message(
@@ -822,18 +809,10 @@ def resolve_morning_content(
     precip_mm: float,
     demo: bool = False,
     force: bool = False,
-) -> tuple[str | None, str | None, str | None, str | None]:
+) -> tuple[str | None, str | None]:
     if not force and not is_morning_window(now):
-        return None, None, None, None
+        return None, None
 
-    # 1. Primär: Selbstständige Websuche per Gemini Google-Search-Grounding (ohne externen Dienst)
-    web_news, web_url = (None, None) if demo else fetch_web_good_news_via_gemini(now)
-    headlines: list[tuple[str, str]] = []
-    if not web_news:
-        headlines = fetch_backup_news_headlines(demo=demo)
-
-    fallback_news = headlines[0][0] if headlines else None
-    fallback_url = headlines[0][1] if headlines else None
     period_summary = summarize_day_periods(hourly_entries, now.date())
 
     fixed_greeting: str | None = None
@@ -842,8 +821,8 @@ def resolve_morning_content(
         if parts:
             fixed_greeting = _sanitize_greeting(parts[now.timetuple().tm_yday % len(parts)])
 
-    llm_greeting, llm_outfit, llm_news, news_idx = (
-        (None, None, None, None)
+    llm_greeting, llm_outfit = (
+        (None, None)
         if demo
         else _fetch_llm_morning_content(
             now,
@@ -857,7 +836,6 @@ def resolve_morning_content(
             precip_prob,
             precip_mm,
             period_summary,
-            headlines,
         )
     )
 
@@ -867,17 +845,7 @@ def resolve_morning_content(
     outfit = llm_outfit or _fallback_outfit_advice(
         hourly_entries, now.date(), t_min, t_max, cur_feels, cur_wind, cur_gust, cond_key, umbrella
     )
-
-    if web_news:
-        good_news = web_news
-        good_news_url = web_url
-    else:
-        good_news = llm_news or fallback_news
-        if news_idx is not None and 0 <= news_idx < len(headlines):
-            good_news_url = headlines[news_idx][1]
-        else:
-            good_news_url = fallback_url
-    return greeting, outfit, good_news, good_news_url
+    return greeting, outfit
 
 
 def build_qr_image(url: str | None, max_px: int = 88) -> Image.Image | None:
@@ -1255,21 +1223,30 @@ def draw_outfit_card(
     """Zeichnet die gut lesbare Kleidungs- & Regenschirm-Empfehlungskarte ohne Überschrift."""
     draw.rounded_rectangle((32, card_top, 568, card_bottom), radius=10, fill=244, outline=0, width=2)
 
-    pad_y = 12 if compact else 16
+    pad_y = 10 if compact else 14
     body_top = card_top + pad_y
     body_h = (card_bottom - card_top) - 2 * pad_y
-    sizes = (20, 19, 18, 17, 16) if compact else (23, 22, 21, 20, 19, 18)
-    max_lines = 5
-    lines, font = wrap_multiline(
-        draw, outfit_text, max_width=504, max_lines=max_lines, bold=False, sizes=sizes
-    )
-    fsize = int(getattr(font, "size", 19))
-    line_h = fsize + (6 if compact else 8)
-    total_h = len(lines) * line_h
+    sizes = (23, 22, 21, 20, 19, 18) if compact else (25, 24, 23, 22, 21, 20, 19)
+    chosen_lines: list[str] = []
+    chosen_font = load_font(sizes[-1], bold=False)
+    chosen_line_h = int(getattr(chosen_font, "size", 19)) + 6
+    for sz in sizes:
+        lh = sz + (6 if compact else 7)
+        max_l = max(3, body_h // lh)
+        lines, font = wrap_multiline(
+            draw, outfit_text, max_width=504, max_lines=max_l, bold=False, sizes=(sz,)
+        )
+        if not (lines and lines[-1].endswith("…")) or sz == sizes[-1]:
+            chosen_lines = lines
+            chosen_font = font
+            chosen_line_h = lh
+            break
+
+    total_h = len(chosen_lines) * chosen_line_h
     y_cur = body_top + max(0, (body_h - total_h) // 2)
-    for line in lines:
-        draw.text((48, y_cur), line, font=font, fill=10, anchor="lt")
-        y_cur += line_h
+    for line in chosen_lines:
+        draw.text((48, y_cur), line, font=chosen_font, fill=0, anchor="lt")
+        y_cur += chosen_line_h
 
 
 def render_image(data: dict, demo: bool = False, force_morning: bool = False) -> Image.Image:
@@ -1305,7 +1282,7 @@ def render_image(data: dict, demo: bool = False, force_morning: bool = False) ->
         hourly_entries, today_date, cond_key_today, daily_prob_today, daily_mm_today
     )
 
-    morning_text, morning_outfit, good_news_text, good_news_url = resolve_morning_content(
+    morning_text, morning_outfit = resolve_morning_content(
         now=now,
         hourly_entries=hourly_entries,
         cond_key=cond_key_today,
@@ -1363,179 +1340,80 @@ def render_image(data: dict, demo: bool = False, force_morning: bool = False) ->
         sun_label = "--:--"
 
     if morning_text:
-        # --- MORGEN-LAYOUT (05:00 - 08:00): Morgen-Karte + Aktuell + Kleidung & Schirm + Stunden + Morgen ---
-        draw.text((32, 26), date_left, font=load_font(26, bold=True), fill=0, anchor="lm")
-        draw.text((568, 26), time_right, font=load_font(20), fill=50, anchor="rm")
-        draw.line((32, 46, 568, 46), fill=0, width=2)
+        # --- MORGEN-LAYOUT (05:00 - 08:00): Kompakte Gruß-Leiste + große, gut lesbare Wetterelemente ---
+        draw.text((32, 27), date_left, font=load_font(28, bold=True), fill=0, anchor="lm")
+        draw.text((568, 27), time_right, font=load_font(22), fill=35, anchor="rm")
+        draw.line((32, 49, 568, 49), fill=0, width=2)
 
-        qr_img = build_qr_image(good_news_url, max_px=88) if good_news_text else None
-        card_top = 56
-        text_left = 44
-        if qr_img is not None:
-            qr_w, qr_h = qr_img.size
-            qr_x = 568 - 8 - qr_w
-            text_max_w = qr_x - text_left - 12
-        else:
-            qr_w = qr_h = qr_x = 0
-            text_max_w = 512
-
+        card_top = 57
+        text_left = 48
         g_lines, g_font = wrap_multiline(
-            draw, morning_text, max_width=text_max_w, max_lines=2, bold=True, sizes=(18, 17, 16, 15)
+            draw, morning_text, max_width=504, max_lines=2, bold=True, sizes=(21, 20, 19, 18)
         )
-        g_line_h = int(getattr(g_font, "size", 17)) + 4
-
-        n_lines: list[str] = []
-        n_font = load_font(14, bold=False)
-        n_line_h = 17
-        if good_news_text:
-            news_full = f"Gute Nachricht: {good_news_text}"
-            n_lines, n_font = wrap_multiline(
-                draw, news_full, max_width=text_max_w, max_lines=2, bold=False, sizes=(15, 14, 13)
-            )
-            n_line_h = int(getattr(n_font, "size", 14)) + 3
-
-        content_h = len(g_lines) * g_line_h + (10 + len(n_lines) * n_line_h if good_news_text else 0)
-        card_h = max(content_h + 16, (qr_h + 14) if qr_img is not None else 0)
-        card_bottom = min(162, card_top + card_h)
+        g_line_h = int(getattr(g_font, "size", 20)) + 5
+        content_h = len(g_lines) * g_line_h
+        card_h = max(50, content_h + 18)
+        card_bottom = min(127, card_top + card_h)
         actual_card_h = card_bottom - card_top
 
-        draw.rounded_rectangle((32, card_top, 568, card_bottom), radius=8, fill=242, outline=0, width=2)
+        draw.rounded_rectangle((32, card_top, 568, card_bottom), radius=9, fill=242, outline=0, width=2)
         y_cur = card_top + max(6, (actual_card_h - content_h) // 2)
         for line in g_lines:
             draw.text((text_left, y_cur), line, font=g_font, fill=0, anchor="lt")
             y_cur += g_line_h
-        if good_news_text:
-            sep_y = y_cur + 3
-            sep_right = (qr_x - 12) if qr_img is not None else 554
-            draw.line((text_left, sep_y, sep_right, sep_y), fill=175, width=1)
-            y_cur = sep_y + 6
-            for line in n_lines:
-                draw.text((text_left, y_cur), line, font=n_font, fill=30, anchor="lt")
-                y_cur += n_line_h
-        if qr_img is not None:
-            qr_y = card_top + (actual_card_h - qr_h) // 2
-            img.paste(qr_img, (qr_x, qr_y))
-            draw.rectangle((qr_x - 1, qr_y - 1, qr_x + qr_w, qr_y + qr_h), outline=160, width=1)
 
-        # Kompaktes Aktuelles Wetter
-        cur_top = card_bottom + 8
-        draw_weather_icon(draw, cur_cond_key, 118, cur_top + 44, 94, is_day=cur_is_day)
-        draw_moon_badge(draw, 118, cur_top + 106, now, font_size=15, radius=8.5)
-        draw.text((216, cur_top - 4), f"{round(cur_temp)}°", font=load_font(74, bold=True), fill=0, anchor="lt")
-        draw.text((220, cur_top + 70), cur_cond_text, font=load_font(22, bold=True), fill=0, anchor="lt")
+        # Aktuelles Wetter (deutlich größer)
+        cur_top = card_bottom + 10
+        draw_weather_icon(draw, cur_cond_key, 122, cur_top + 48, 108, is_day=cur_is_day)
+        draw_moon_badge(draw, 122, cur_top + 116, now, font_size=17, radius=9.5)
+        draw.text((226, cur_top - 6), f"{round(cur_temp)}°", font=load_font(86, bold=True), fill=0, anchor="lt")
+        draw.text((230, cur_top + 80), cur_cond_text, font=load_font(25, bold=True), fill=0, anchor="lt")
         gust_part = f" (Böen {round(cur_gust)})" if cur_gust > cur_wind + 2 else ""
         detail_str = f"Gefühlt {round(cur_feels)}° · Wind {round(cur_wind)} km/h {cur_dir}{gust_part}"
-        detail_font = load_font(16)
-        if _text_width(draw, detail_str, detail_font) > 348:
-            detail_str = f"Gefühlt {round(cur_feels)}° · Wind {round(cur_wind)} {cur_dir}{gust_part}"
-        draw.text((220, cur_top + 98), detail_str, font=detail_font, fill=50, anchor="lt")
+        detail_font = load_font(19)
+        if _text_width(draw, detail_str, detail_font) > 338:
+            detail_font = load_font(17)
+            if _text_width(draw, detail_str, detail_font) > 338:
+                detail_str = f"Gefühlt {round(cur_feels)}° · Wind {round(cur_wind)} {cur_dir}{gust_part}"
+        draw.text((230, cur_top + 111), detail_str, font=detail_font, fill=35, anchor="lt")
 
         # Tages-Infoleiste
-        bar_top = cur_top + 124
-        bar_bottom = bar_top + 40
+        bar_top = cur_top + 138
+        bar_bottom = bar_top + 46
         bar_mid = (bar_top + bar_bottom) / 2
-        draw.rounded_rectangle((32, bar_top, 568, bar_bottom), radius=8, fill=238, outline=120, width=2)
-        draw.text((46, bar_mid), f"Tag: {t_min_0}° / {t_max_0}°", font=load_font(18, bold=True), fill=0, anchor="lm")
-        draw.text((314, bar_mid), rain_label, font=load_font(17), fill=0, anchor="mm")
-        draw.text((554, bar_mid), sun_label, font=load_font(18), fill=0, anchor="rm")
+        draw.rounded_rectangle((32, bar_top, 568, bar_bottom), radius=8, fill=238, outline=110, width=2)
+        draw.text((48, bar_mid), f"Tag: {t_min_0}° / {t_max_0}°", font=load_font(20, bold=True), fill=0, anchor="lm")
+        draw.text((314, bar_mid), rain_label, font=load_font(19), fill=0, anchor="mm")
+        draw.text((552, bar_mid), sun_label, font=load_font(20), fill=0, anchor="rm")
 
-        # Große Kleidungs- & Schirm-Karte
+        # Große Kleidungs- & Schirm-Karte (nutzt den gewonnenen Platz voll aus!)
         outfit_top = bar_bottom + 10
-        outfit_bottom = outfit_top + 150
+        outfit_bottom = 492
         draw_outfit_card(draw, outfit_top, outfit_bottom, outfit_text, umbrella, compact=True)
 
-        # Nächste Stunden (5 breite Spalten)
-        hourly_top = outfit_bottom + 12
+        # Nächste Stunden (5 breite, größere Spalten)
+        hourly_top = 502
         future_hourly = [e for e in hourly_entries if e["dt"] > now]
         upcoming = future_hourly[::HOURLY_STEP][:5]
         horizon_h = max(1, round((upcoming[-1]["dt"] - now).total_seconds() / 3600)) if upcoming else 10
-        draw.text((32, hourly_top), f"Nächste {horizon_h} Stunden", font=load_font(20, bold=True), fill=35, anchor="lt")
+        draw.text((32, hourly_top), f"Nächste {horizon_h} Stunden", font=load_font(21, bold=True), fill=25, anchor="lt")
         col_w = 536 / 5
         for slot, s in enumerate(upcoming):
             cx = 32 + col_w / 2 + slot * col_w
-            draw.text((cx, hourly_top + 40), s["dt"].strftime("%H:%M"), font=load_font(19, bold=True), fill=0, anchor="mm")
-            draw_weather_icon(draw, s["cond_key"], cx, hourly_top + 78, 42, is_day=s["is_day"])
-            draw.text((cx, hourly_top + 114), f"{round(s['temp_c'])}°", font=load_font(22, bold=True), fill=0, anchor="mm")
-            draw.text((cx, hourly_top + 137), f"{round(s['wind_kmh'])} {s['wind_dir']}", font=load_font(15), fill=55, anchor="mm")
+            draw.text((cx, hourly_top + 42), s["dt"].strftime("%H:%M"), font=load_font(21, bold=True), fill=0, anchor="mm")
+            draw_weather_icon(draw, s["cond_key"], cx, hourly_top + 84, 46, is_day=s["is_day"])
+            draw.text((cx, hourly_top + 124), f"{round(s['temp_c'])}°", font=load_font(24, bold=True), fill=0, anchor="mm")
+            draw.text((cx, hourly_top + 149), f"{round(s['wind_kmh'])} {s['wind_dir']}", font=load_font(17), fill=35, anchor="mm")
             p_str = fmt_mm(s["precip_mm"]) if s["precip_mm"] >= 0.1 else (f"{round(float(s['precip_prob']))} %" if s["precip_prob"] is not None else "0 mm")
-            draw.text((cx, hourly_top + 155), p_str, font=load_font(15), fill=75, anchor="mm")
+            draw.text((cx, hourly_top + 170), p_str, font=load_font(17), fill=50, anchor="mm")
 
-        div_y = min(694, hourly_top + 170)
-        draw.line((32, div_y, 568, div_y), fill=140, width=1)
+        div_y = 688
+        draw.line((32, div_y, 568, div_y), fill=130, width=1)
 
         if tomorrow_day:
             title_y = div_y + 10
-            draw.text((32, title_y), "Morgen", font=load_font(20, bold=True), fill=35, anchor="lt")
-            yc = min(766, title_y + 46)
-            d_min, d_max = round(tomorrow_day["t_min"]), round(tomorrow_day["t_max"])
-            d_prob, d_mm = tomorrow_day["precip_prob"], tomorrow_day["precip_mm"]
-            d_rain = (
-                f"Regen: {round(float(d_prob))}% · {fmt_mm(d_mm)}"
-                if d_prob is not None and d_mm >= 0.1
-                else (f"Regen: {round(float(d_prob))} %" if d_prob is not None else f"Regen: {fmt_mm(d_mm)}")
-            )
-            draw.text((32, yc), WEEKDAYS[tomorrow_day["date"].weekday()], font=load_font(24, bold=True), fill=0, anchor="lm")
-            draw_weather_icon(draw, tomorrow_day["cond_key"], 210, yc, 42, is_day=True)
-            draw.text((244, yc - 11), tomorrow_day["cond_text"], font=load_font(19), fill=20, anchor="lm")
-            draw.text((244, yc + 13), d_rain, font=load_font(15), fill=65, anchor="lm")
-            draw.text((568, yc), f"{d_min}° / {d_max}°", font=load_font(24, bold=True), fill=0, anchor="rm")
-    else:
-        # --- TAGES-LAYOUT (08:00 - 24:00): Aktuell + Große Kleidung & Schirm-Karte + Stunden + Morgen ---
-        draw.text((32, 28), date_left, font=load_font(28, bold=True), fill=0, anchor="lm")
-        draw.text((568, 28), time_right, font=load_font(22), fill=50, anchor="rm")
-        draw.line((32, 50, 568, 50), fill=0, width=2)
-
-        # Aktuelles Wetter (groß & auf einen Blick)
-        cur_top = 60
-        draw_weather_icon(draw, cur_cond_key, 124, cur_top + 54, 118, is_day=cur_is_day)
-        draw_moon_badge(draw, 124, cur_top + 130, now, font_size=17, radius=9.5)
-        draw.text((232, cur_top - 4), f"{round(cur_temp)}°", font=load_font(90, bold=True), fill=0, anchor="lt")
-        draw.text((236, cur_top + 88), cur_cond_text, font=load_font(25, bold=True), fill=0, anchor="lt")
-        gust_part = f" (Böen {round(cur_gust)})" if cur_gust > cur_wind + 2 else ""
-        detail_str = f"Gefühlt {round(cur_feels)}° · Wind {round(cur_wind)} km/h {cur_dir}{gust_part}"
-        detail_font = load_font(18)
-        if _text_width(draw, detail_str, detail_font) > 332:
-            detail_font = load_font(16)
-        draw.text((236, cur_top + 120), detail_str, font=detail_font, fill=50, anchor="lt")
-
-        # Tages-Infoleiste
-        bar_top = 216
-        bar_bottom = bar_top + 48
-        bar_mid = (bar_top + bar_bottom) / 2
-        draw.rounded_rectangle((32, bar_top, 568, bar_bottom), radius=8, fill=238, outline=120, width=2)
-        draw.text((48, bar_mid), f"Tag: {t_min_0}° / {t_max_0}°", font=load_font(19, bold=True), fill=0, anchor="lm")
-        draw.text((314, bar_mid), rain_label, font=load_font(18), fill=0, anchor="mm")
-        draw.text((552, bar_mid), sun_label, font=load_font(19), fill=0, anchor="rm")
-
-        # HERO: Große Kleidungs- & Regenschirm-Karte (192px hoch, 20-21pt Fließtext!)
-        outfit_top = 276
-        outfit_bottom = 468
-        draw_outfit_card(draw, outfit_top, outfit_bottom, outfit_text, umbrella, compact=False)
-
-        # Nächste Stunden (5 breite Spalten)
-        hourly_top = 482
-        future_hourly = [e for e in hourly_entries if e["dt"] > now]
-        upcoming = future_hourly[::HOURLY_STEP][:5]
-        horizon_h = max(1, round((upcoming[-1]["dt"] - now).total_seconds() / 3600)) if upcoming else 10
-        draw.text((32, hourly_top), f"Nächste {horizon_h} Stunden", font=load_font(22, bold=True), fill=35, anchor="lt")
-        col_w = 536 / 5
-        for slot, s in enumerate(upcoming):
-            cx = 32 + col_w / 2 + slot * col_w
-            draw.text((cx, hourly_top + 44), s["dt"].strftime("%H:%M"), font=load_font(21, bold=True), fill=0, anchor="mm")
-            draw_weather_icon(draw, s["cond_key"], cx, hourly_top + 88, 48, is_day=s["is_day"])
-            draw.text((cx, hourly_top + 130), f"{round(s['temp_c'])}°", font=load_font(24, bold=True), fill=0, anchor="mm")
-            draw.text((cx, hourly_top + 156), f"{round(s['wind_kmh'])} {s['wind_dir']}", font=load_font(16), fill=55, anchor="mm")
-            p_str = fmt_mm(s["precip_mm"]) if s["precip_mm"] >= 0.1 else (f"{round(float(s['precip_prob']))} %" if s["precip_prob"] is not None else "0 mm")
-            draw.text((cx, hourly_top + 176), p_str, font=load_font(16), fill=75, anchor="mm")
-
-        div_y = 678
-        draw.line((32, div_y, 568, div_y), fill=140, width=1)
-
-        # Morgen (1 große, gut lesbare Zeile)
-        if tomorrow_day:
-            title_y = div_y + 12
-            draw.text((32, title_y), "Morgen", font=load_font(22, bold=True), fill=35, anchor="lt")
-            yc = 752
+            draw.text((32, title_y), "Morgen", font=load_font(21, bold=True), fill=25, anchor="lt")
+            yc = 755
             d_min, d_max = round(tomorrow_day["t_min"]), round(tomorrow_day["t_max"])
             d_prob, d_mm = tomorrow_day["precip_prob"], tomorrow_day["precip_mm"]
             d_rain = (
@@ -1544,10 +1422,81 @@ def render_image(data: dict, demo: bool = False, force_morning: bool = False) ->
                 else (f"Regen: {round(float(d_prob))} %" if d_prob is not None else f"Regen: {fmt_mm(d_mm)}")
             )
             draw.text((32, yc), WEEKDAYS[tomorrow_day["date"].weekday()], font=load_font(26, bold=True), fill=0, anchor="lm")
-            draw_weather_icon(draw, tomorrow_day["cond_key"], 212, yc, 46, is_day=True)
-            draw.text((248, yc - 12), tomorrow_day["cond_text"], font=load_font(21), fill=20, anchor="lm")
-            draw.text((248, yc + 14), d_rain, font=load_font(17), fill=65, anchor="lm")
+            draw_weather_icon(draw, tomorrow_day["cond_key"], 214, yc, 46, is_day=True)
+            draw.text((250, yc - 12), tomorrow_day["cond_text"], font=load_font(21), fill=10, anchor="lm")
+            draw.text((250, yc + 14), d_rain, font=load_font(18), fill=45, anchor="lm")
             draw.text((568, yc), f"{d_min}° / {d_max}°", font=load_font(26, bold=True), fill=0, anchor="rm")
+    else:
+        # --- TAGES-LAYOUT (08:00 - 24:00): Aktuell + Große Kleidung & Schirm-Karte + Stunden + Morgen ---
+        draw.text((32, 28), date_left, font=load_font(30, bold=True), fill=0, anchor="lm")
+        draw.text((568, 28), time_right, font=load_font(22), fill=35, anchor="rm")
+        draw.line((32, 51, 568, 51), fill=0, width=2)
+
+        # Aktuelles Wetter (groß & auf einen Blick)
+        cur_top = 60
+        draw_weather_icon(draw, cur_cond_key, 124, cur_top + 54, 122, is_day=cur_is_day)
+        draw_moon_badge(draw, 124, cur_top + 132, now, font_size=18, radius=10.0)
+        draw.text((232, cur_top - 1), f"{round(cur_temp)}°", font=load_font(96, bold=True), fill=0, anchor="lt")
+        draw.text((236, cur_top + 90), cur_cond_text, font=load_font(27, bold=True), fill=0, anchor="lt")
+        gust_part = f" (Böen {round(cur_gust)})" if cur_gust > cur_wind + 2 else ""
+        detail_str = f"Gefühlt {round(cur_feels)}° · Wind {round(cur_wind)} km/h {cur_dir}{gust_part}"
+        detail_font = load_font(20)
+        if _text_width(draw, detail_str, detail_font) > 332:
+            detail_font = load_font(18)
+            if _text_width(draw, detail_str, detail_font) > 332:
+                detail_font = load_font(16)
+        draw.text((236, cur_top + 123), detail_str, font=detail_font, fill=35, anchor="lt")
+
+        # Tages-Infoleiste
+        bar_top = 220
+        bar_bottom = bar_top + 50
+        bar_mid = (bar_top + bar_bottom) / 2
+        draw.rounded_rectangle((32, bar_top, 568, bar_bottom), radius=8, fill=238, outline=110, width=2)
+        draw.text((48, bar_mid), f"Tag: {t_min_0}° / {t_max_0}°", font=load_font(21, bold=True), fill=0, anchor="lm")
+        draw.text((314, bar_mid), rain_label, font=load_font(20), fill=0, anchor="mm")
+        draw.text((552, bar_mid), sun_label, font=load_font(21), fill=0, anchor="rm")
+
+        # HERO: Große Kleidungs- & Regenschirm-Karte (196px hoch, bis 25pt Fließtext!)
+        outfit_top = 282
+        outfit_bottom = 478
+        draw_outfit_card(draw, outfit_top, outfit_bottom, outfit_text, umbrella, compact=False)
+
+        # Nächste Stunden (5 breite Spalten)
+        hourly_top = 490
+        future_hourly = [e for e in hourly_entries if e["dt"] > now]
+        upcoming = future_hourly[::HOURLY_STEP][:5]
+        horizon_h = max(1, round((upcoming[-1]["dt"] - now).total_seconds() / 3600)) if upcoming else 10
+        draw.text((32, hourly_top), f"Nächste {horizon_h} Stunden", font=load_font(23, bold=True), fill=25, anchor="lt")
+        col_w = 536 / 5
+        for slot, s in enumerate(upcoming):
+            cx = 32 + col_w / 2 + slot * col_w
+            draw.text((cx, hourly_top + 44), s["dt"].strftime("%H:%M"), font=load_font(22, bold=True), fill=0, anchor="mm")
+            draw_weather_icon(draw, s["cond_key"], cx, hourly_top + 88, 50, is_day=s["is_day"])
+            draw.text((cx, hourly_top + 130), f"{round(s['temp_c'])}°", font=load_font(26, bold=True), fill=0, anchor="mm")
+            draw.text((cx, hourly_top + 156), f"{round(s['wind_kmh'])} {s['wind_dir']}", font=load_font(18), fill=35, anchor="mm")
+            p_str = fmt_mm(s["precip_mm"]) if s["precip_mm"] >= 0.1 else (f"{round(float(s['precip_prob']))} %" if s["precip_prob"] is not None else "0 mm")
+            draw.text((cx, hourly_top + 178), p_str, font=load_font(18), fill=50, anchor="mm")
+
+        div_y = 684
+        draw.line((32, div_y, 568, div_y), fill=130, width=1)
+
+        # Morgen (1 große, gut lesbare Zeile)
+        if tomorrow_day:
+            title_y = div_y + 11
+            draw.text((32, title_y), "Morgen", font=load_font(22, bold=True), fill=25, anchor="lt")
+            yc = 756
+            d_min, d_max = round(tomorrow_day["t_min"]), round(tomorrow_day["t_max"])
+            d_prob, d_mm = tomorrow_day["precip_prob"], tomorrow_day["precip_mm"]
+            d_rain = (
+                f"Regen: {round(float(d_prob))}% · {fmt_mm(d_mm)}"
+                if d_prob is not None and d_mm >= 0.1
+                else (f"Regen: {round(float(d_prob))} %" if d_prob is not None else f"Regen: {fmt_mm(d_mm)}")
+            )
+            draw.text((32, yc), WEEKDAYS[tomorrow_day["date"].weekday()], font=load_font(27, bold=True), fill=0, anchor="lm")
+            draw_weather_icon(draw, tomorrow_day["cond_key"], 216, yc, 48, is_day=True)
+            draw.text((252, yc - 13), tomorrow_day["cond_text"], font=load_font(22), fill=10, anchor="lm")
+            draw.text((252, yc + 14), d_rain, font=load_font(19), fill=45, anchor="lm")
+            draw.text((568, yc), f"{d_min}° / {d_max}°", font=load_font(27, bold=True), fill=0, anchor="rm")
 
     return img
 
